@@ -672,16 +672,16 @@
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
-	};
-	7AE2FA5B1A28EA0F0087D33F /* Build configuration list for PBXNativeTarget "Deltarune Tests" */ = {
-		isa = PBXBuildConfigurationList;
-		buildConfigurations = (
-			7AE2FA5C1A28EA0F0087D33F /* Debug */,
-			7AE2FA5D1A28EA0F0087D33F /* Release */,
-		);
-		defaultConfigurationIsVisible = 0;
-		defaultConfigurationName = Release;
-	};
+		};
+		7AE2FA5B1A28EA0F0087D33F /* Build configuration list for PBXNativeTarget "Deltarune Tests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				7AE2FA5C1A28EA0F0087D33F /* Debug */,
+				7AE2FA5D1A28EA0F0087D33F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 	/* End XCConfigurationList section */
 };
 rootObject = 7AD06ADB17A901A300B37894 /* Project object */;
