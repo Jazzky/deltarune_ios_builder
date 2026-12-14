@@ -6,7 +6,7 @@
 	objectVersion = 46;
 	objects = {
 
-/* Begin PBXBuildFile section */
+		/* Begin PBXBuildFile section */
 		0197A77A2786F9F800E38F62 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0197A7792786F9F800E38F62 /* Security.framework */; };
 		1F6F0F6F27568F1E00CA3848 /* yoyo_ios_runner_interpreted.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1F6F0F6E27568F1E00CA3848 /* yoyo_ios_runner_interpreted.xcframework */; };
 		1F97EAA623916C8A00238BC4 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 1F97EAA523916C8A00238BC4 /* LaunchScreen.storyboard */; };
@@ -26,9 +26,8 @@
 		7AD06BF817A90F8A00B37894 /* GameKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7AD06BF717A90F8A00B37894 /* GameKit.framework */; };
 		7AD06BFA17A90F9400B37894 /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7AD06BF917A90F9400B37894 /* AudioToolbox.framework */; };
 		1FDE5CF524AE1DB000CE0355 /* CoreServices.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1FDE5CF424AE1DB000CE0355 /* CoreServices.framework */; };
-        1FDE5CF724AE1E1E00CE0355 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1FDE5CF624AE1E1E00CE0355 /* UIKit.framework */; };
+		1FDE5CF724AE1E1E00CE0355 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1FDE5CF624AE1E1E00CE0355 /* UIKit.framework */; };
 		7AD06C0C17A90FF100B37894 /* CFNetwork.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7AD06C0B17A90FF100B37894 /* CFNetwork.framework */; };
-		ABCD002117A91ADB00B37894 /* GameData in Resources */ = {isa = PBXBuildFile; fileRef = ABCD002017A91ADB00B37894 /* GameData */; };
 		7AD06C1D17A910E000B37894 /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7AD06C1C17A910E000B37894 /* SystemConfiguration.framework */; };
 		7AD06C2817A918BB00B37894 /* MainWindow-iPhone.xib in Resources */ = {isa = PBXBuildFile; fileRef = 7AD06C2417A918BB00B37894 /* MainWindow-iPhone.xib */; };
 		7AD06C2917A918BB00B37894 /* MainWindow.xib in Resources */ = {isa = PBXBuildFile; fileRef = 7AD06C2517A918BB00B37894 /* MainWindow.xib */; };
@@ -36,9 +35,9 @@
 		7AE2FA581A28EA0F0087D33F /* Deltarune_Tests.m in Sources */ = {isa = PBXBuildFile; fileRef = 7AE2FA571A28EA0F0087D33F /* Deltarune_Tests.m */; };
 		8A1826131FBB36D5009DA2D8 /* Images.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8A1826121FBB36D5009DA2D8 /* Images.xcassets */; };
 		ABCD003117A91ADB00B37894 /* arch.mm in Sources */ = {isa = PBXBuildFile; fileRef = ABCD003017A91ADB00B37894 /* arch.mm */; };
-/* End PBXBuildFile section */
+		/* End PBXBuildFile section */
 
-/* Begin PBXBuildRule section */
+		/* Begin PBXBuildRule section */
 		0C1A90DC26767D8B00BA3CE7 /* PBXBuildRule */ = {
 			isa = PBXBuildRule;
 			compilerSpec = com.apple.compilers.proxy.script;
@@ -50,9 +49,9 @@
 			);
 			script = "";
 		};
-/* End PBXBuildRule section */
+		/* End PBXBuildRule section */
 
-/* Begin PBXContainerItemProxy section */
+		/* Begin PBXContainerItemProxy section */
 		1FBF42E41B4A895400C066FE /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 7AD06ADB17A901A300B37894 /* Project object */;
@@ -60,9 +59,9 @@
 			remoteGlobalIDString = 7AD06AE217A901A300B37894;
 			remoteInfo = Deltarune;
 		};
-/* End PBXContainerItemProxy section */
+		/* End PBXContainerItemProxy section */
 
-/* Begin PBXFileReference section */
+		/* Begin PBXFileReference section */
 		0197A7792786F9F800E38F62 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		1F6F0F6E27568F1E00CA3848 /* yoyo_ios_runner_interpreted.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = yoyo_ios_runner_interpreted.xcframework; path = "Deltarune/Supporting Files/yoyo_ios_runner_interpreted.xcframework"; sourceTree = "<group>"; };
 		1F97EAA523916C8A00238BC4 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
@@ -88,7 +87,7 @@
 		7AD06C2517A918BB00B37894 /* MainWindow.xib */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = file.xib; name = "MainWindow.xib"; path = "Supporting Files/MainWindow.xib"; sourceTree = "<group>"; };
 		7AD06C2617A918BB00B37894 /* OverlayViewController.xib */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = file.xib; name = "OverlayViewController.xib"; path = "Supporting Files/OverlayViewController.xib"; sourceTree = "<group>"; };
 		1FDE5CF424AE1DB000CE0355 /* CoreServices.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreServices.framework; path = System/Library/Frameworks/CoreServices.framework; sourceTree = SDKROOT; };
-        1FDE5CF624AE1E1E00CE0355 /* UIKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = System/Library/Frameworks/UIKit.framework; sourceTree = SDKROOT; };
+		1FDE5CF624AE1E1E00CE0355 /* UIKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = System/Library/Frameworks/UIKit.framework; sourceTree = SDKROOT; };
 		7AD06AEE17A901A300B37894 /* Deltarune-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Deltarune-Info.plist"; path = "Supporting Files/Deltarune-Info.plist"; sourceTree = "<group>"; };
 		6AA50C2B2B582E380097CE99 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; name = "PrivacyInfo.xcprivacy"; path = "Supporting Files/PrivacyInfo.xcprivacy"; sourceTree = "<group>"; };
 		7AD06AF017A901A300B37894 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
@@ -97,46 +96,45 @@
 		7AE2FA561A28EA0F0087D33F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		7AE2FA571A28EA0F0087D33F /* Deltarune_Tests.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Deltarune_Tests.m; sourceTree = "<group>"; };
 		8A1826121FBB36D5009DA2D8 /* Images.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Images.xcassets; sourceTree = "<group>"; };
-		ABCD002017A91ADB00B37894 /* GameData */ = {isa = PBXFileReference; lastKnownFileType = folder; name = GameData; path = GameData; sourceTree = "<group>"; };
 		ABCD003017A91ADB00B37894 /* arch.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = arch.mm; path = Game/arch.mm; sourceTree = "<group>"; };
-/* End PBXFileReference section */
+		/* End PBXFileReference section */
 
-/* Begin PBXFrameworksBuildPhase section */
+		/* Begin PBXFrameworksBuildPhase section */
 		7AD06AE017A901A300B37894 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 				0197A77A2786F9F800E38F62 /* Security.framework in Frameworks */,
-				7AFF92BA182126C700930E8B /* libiconv.tbd in Frameworks */,
-				8A748C8E200E000F002953FE /* libresolv.tbd in Frameworks */,
-				7AD06C1D17A910E000B37894 /* SystemConfiguration.framework in Frameworks */,
-				7AD06C0C17A90FF100B37894 /* CFNetwork.framework in Frameworks */,
-				7AD06BFA17A90F9400B37894 /* AudioToolbox.framework in Frameworks */,
-				1F6F0F6F27568F1E00CA3848 /* yoyo_ios_runner_interpreted.xcframework in Frameworks */,
-				1FDE5CF724AE1E1E00CE0355 /* UIKit.framework in Frameworks */,
-                1FDE5CF524AE1DB000CE0355 /* CoreServices.framework in Frameworks */,
-				7AD06BF817A90F8A00B37894 /* GameKit.framework in Frameworks */,
-				7AD06BF617A90F8400B37894 /* AVFoundation.framework in Frameworks */,
-				7AD06BF617A90F8440B37894 /* AVKit.framework in Frameworks */,
-				7AD06BF417A90F7700B37894 /* libz.tbd in Frameworks */,
-				7AD06BF217A90F6A00B37894 /* OpenGLES.framework in Frameworks */,
-				7AD06BF017A90F6200B37894 /* QuartzCore.framework in Frameworks */,
-				7AD06AEB17A901A300B37894 /* CoreGraphics.framework in Frameworks */,
-				1F2C502727DA379B006091B2 /* CoreVideo.framework in Frameworks */,
-				1F2C502527DA3791006091B2 /* CoreMedia.framework in Frameworks */,
+			7AFF92BA182126C700930E8B /* libiconv.tbd in Frameworks */,
+			8A748C8E200E000F002953FE /* libresolv.tbd in Frameworks */,
+			7AD06C1D17A910E000B37894 /* SystemConfiguration.framework in Frameworks */,
+			7AD06C0C17A90FF100B37894 /* CFNetwork.framework in Frameworks */,
+			7AD06BFA17A90F9400B37894 /* AudioToolbox.framework in Frameworks */,
+			1F6F0F6F27568F1E00CA3848 /* yoyo_ios_runner_interpreted.xcframework in Frameworks */,
+			1FDE5CF724AE1E1E00CE0355 /* UIKit.framework in Frameworks */,
+			1FDE5CF524AE1DB000CE0355 /* CoreServices.framework in Frameworks */,
+			7AD06BF817A90F8A00B37894 /* GameKit.framework in Frameworks */,
+			7AD06BF617A90F8400B37894 /* AVFoundation.framework in Frameworks */,
+			7AD06BF617A90F8440B37894 /* AVKit.framework in Frameworks */,
+			7AD06BF417A90F7700B37894 /* libz.tbd in Frameworks */,
+			7AD06BF217A90F6A00B37894 /* OpenGLES.framework in Frameworks */,
+			7AD06BF017A90F6200B37894 /* QuartzCore.framework in Frameworks */,
+			7AD06AEB17A901A300B37894 /* CoreGraphics.framework in Frameworks */,
+			1F2C502727DA379B006091B2 /* CoreVideo.framework in Frameworks */,
+			1F2C502527DA3791006091B2 /* CoreMedia.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-/* End PBXFrameworksBuildPhase section */
+		/* End PBXFrameworksBuildPhase section */
 
-/* Begin PBXGroup section */
+		/* Begin PBXGroup section */
 		7AD06ADA17A901A300B37894 = {
 			isa = PBXGroup;
 			children = (
 				7AD06AEC17A901A300B37894 /* Deltarune */,
-				7AE2FA541A28EA0F0087D33F /* Deltarune Tests */,
-				7AD06AE517A901A300B37894 /* Frameworks */,
-				7AD06AE417A901A300B37894 /* Products */,
+			   7AE2FA541A28EA0F0087D33F /* Deltarune Tests */,
+			   7AD06AE517A901A300B37894 /* Frameworks */,
+			   7AD06AE417A901A300B37894 /* Products */,
 			);
 			sourceTree = "<group>";
 		};
@@ -144,7 +142,7 @@
 			isa = PBXGroup;
 			children = (
 				7AD06AE317A901A300B37894 /* Deltarune.app */,
-				7AE2FA531A28EA0F0087D33F /* Deltarune Tests.xctest */,
+			   7AE2FA531A28EA0F0087D33F /* Deltarune Tests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -153,23 +151,23 @@
 			isa = PBXGroup;
 			children = (
 				0197A7792786F9F800E38F62 /* Security.framework */,
-				1F6F0F6E27568F1E00CA3848 /* yoyo_ios_runner_interpreted.xcframework */,
-			    1FDE5CF624AE1E1E00CE0355 /* UIKit.framework */,
-                1FDE5CF424AE1DB000CE0355 /* CoreServices.framework */,
-				7AD06C1C17A910E000B37894 /* SystemConfiguration.framework */,
-				7AD06BF117A90F6A00B37894 /* OpenGLES.framework */,
-				7AD06BEF17A90F6200B37894 /* QuartzCore.framework */,
-				7AD06BF717A90F8A00B37894 /* GameKit.framework */,
-				7AD06BF917A90F9400B37894 /* AudioToolbox.framework */,
-				7AD06BF517A90F8400B37894 /* AVFoundation.framework */,
-				7AD06BF517A90F8440B37894 /* AVKit.framework */,
-				7AD06AEA17A901A300B37894 /* CoreGraphics.framework */,
-				1F2C502627DA379B006091B2 /* CoreVideo.framework */,
-				1F2C502427DA3791006091B2 /* CoreMedia.framework */,
-				7AD06C0B17A90FF100B37894 /* CFNetwork.framework */,
-				7AFF92B9182126C700930E8B /* libiconv.tbd */,
-				8A748C8D200E000F002953FE /* libresolv.tbd */,
-				7AD06BF317A90F7700B37894 /* libz.tbd */,
+			   1F6F0F6E27568F1E00CA3848 /* yoyo_ios_runner_interpreted.xcframework */,
+			   1FDE5CF624AE1E1E00CE0355 /* UIKit.framework */,
+			   1FDE5CF424AE1DB000CE0355 /* CoreServices.framework */,
+			   7AD06C1C17A910E000B37894 /* SystemConfiguration.framework */,
+			   7AD06BF117A90F6A00B37894 /* OpenGLES.framework */,
+			   7AD06BEF17A90F6200B37894 /* QuartzCore.framework */,
+			   7AD06BF717A90F8A00B37894 /* GameKit.framework */,
+			   7AD06BF917A90F9400B37894 /* AudioToolbox.framework */,
+			   7AD06BF517A90F8400B37894 /* AVFoundation.framework */,
+			   7AD06BF517A90F8440B37894 /* AVKit.framework */,
+			   7AD06AEA17A901A300B37894 /* CoreGraphics.framework */,
+			   1F2C502627DA379B006091B2 /* CoreVideo.framework */,
+			   1F2C502427DA3791006091B2 /* CoreMedia.framework */,
+			   7AD06C0B17A90FF100B37894 /* CFNetwork.framework */,
+			   7AFF92B9182126C700930E8B /* libiconv.tbd */,
+			   8A748C8D200E000F002953FE /* libresolv.tbd */,
+			   7AD06BF317A90F7700B37894 /* libz.tbd */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -178,12 +176,11 @@
 			isa = PBXGroup;
 			children = (
 				1F97EAA523916C8A00238BC4 /* LaunchScreen.storyboard */,
-				1FB114DA1D995B2600674D0D /* Deltarune.entitlements */,
-				ABCD002017A91ADB00B37894 /* GameData */,
-				7AD06C2C17A91ADB00B37894 /* Runner */,
-				7AD06C2B17A91ACC00B37894 /* Game */,
-				8A1826121FBB36D5009DA2D8 /* Images.xcassets */,
-				7AD06C2D17A91AD000B37894 /* Supporting Files */,
+			   1FB114DA1D995B2600674D0D /* Deltarune.entitlements */,
+			   7AD06C2C17A91ADB00B37894 /* Runner */,
+			   7AD06C2B17A91ACC00B37894 /* Game */,
+			   8A1826121FBB36D5009DA2D8 /* Images.xcassets */,
+			   7AD06C2D17A91AD000B37894 /* Supporting Files */,
 			);
 			path = Deltarune;
 			sourceTree = "<group>";
@@ -192,14 +189,14 @@
 			isa = PBXGroup;
 			children = (
 				1FF7A5DD2396AA2E00AA357F /* launchscreen-landscape.png */,
-				1FF7A5D12396A56E00AA357F /* launchscreen.png */,
-				7AD06C2417A918BB00B37894 /* MainWindow-iPhone.xib */,
-				7AD06C2517A918BB00B37894 /* MainWindow.xib */,
-				7AD06C2617A918BB00B37894 /* OverlayViewController.xib */,
-				7AD06AEE17A901A300B37894 /* Deltarune-Info.plist */,
-				6AA50C2B2B582E380097CE99 /* PrivacyInfo.xcprivacy */,
-				7AD06AEF17A901A300B37894 /* InfoPlist.strings */,
-				7AD06AF417A901A300B37894 /* Deltarune-Prefix.pch */,
+			   1FF7A5D12396A56E00AA357F /* launchscreen.png */,
+			   7AD06C2417A918BB00B37894 /* MainWindow-iPhone.xib */,
+			   7AD06C2517A918BB00B37894 /* MainWindow.xib */,
+			   7AD06C2617A918BB00B37894 /* OverlayViewController.xib */,
+			   7AD06AEE17A901A300B37894 /* Deltarune-Info.plist */,
+			   6AA50C2B2B582E380097CE99 /* PrivacyInfo.xcprivacy */,
+			   7AD06AEF17A901A300B37894 /* InfoPlist.strings */,
+			   7AD06AF417A901A300B37894 /* Deltarune-Prefix.pch */,
 			);
 			name = "Supporting Files";
 			sourceTree = "<group>";
@@ -223,15 +220,15 @@
 			isa = PBXGroup;
 			children = (
 				7AE2FA571A28EA0F0087D33F /* Deltarune_Tests.m */,
-				7AE2FA561A28EA0F0087D33F /* Info.plist */,
+			   7AE2FA561A28EA0F0087D33F /* Info.plist */,
 			);
 			path = "Deltarune Tests";
 			sourceTree = "<group>";
 		};
 
-/* End PBXGroup section */
+		/* End PBXGroup section */
 
-/* Begin PBXNativeTarget section */
+		/* Begin PBXNativeTarget section */
 		7AD06AE217A901A300B37894 /* Deltarune */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 7AD06B0017A901A400B37894 /* Build configuration list for PBXNativeTarget "Deltarune" */;
@@ -270,9 +267,9 @@
 			productReference = 7AE2FA531A28EA0F0087D33F /* Deltarune Tests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
-/* End PBXNativeTarget section */
+		/* End PBXNativeTarget section */
 
-/* Begin PBXProject section */
+		/* Begin PBXProject section */
 		7AD06ADB17A901A300B37894 /* Project object */ = {
 			isa = PBXProject;
 			attributes = {
@@ -312,29 +309,28 @@
 			projectRoot = "";
 			targets = (
 				7AD06AE217A901A300B37894 /* Deltarune */,
-				7AE2FA521A28EA0F0087D33F /* Deltarune Tests */,
+			  7AE2FA521A28EA0F0087D33F /* Deltarune Tests */,
 			);
 		};
-/* End PBXProject section */
+		/* End PBXProject section */
 
-/* Begin PBXResourcesBuildPhase section */
+		/* Begin PBXResourcesBuildPhase section */
 		7AD06AE117A901A300B37894 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 				1F97EAA623916C8A00238BC4 /* LaunchScreen.storyboard in Resources */,
-				1FF7A5DE2396AA2E00AA357F /* launchscreen-landscape.png in Resources */,
-				1FF7A5D62396A56E00AA357F /* launchscreen.png in Resources */,
-    			7AD06AF117A901A300B37894 /* InfoPlist.strings in Resources */,
-				7AD06C2817A918BB00B37894 /* MainWindow-iPhone.xib in Resources */,
-				7AD06C2917A918BB00B37894 /* MainWindow.xib in Resources */,
-				7AD06C2A17A918BB00B37894 /* OverlayViewController.xib in Resources */,
-				8A1826131FBB36D5009DA2D8 /* Images.xcassets in Resources */,
-				ABCD002117A91ADB00B37894 /* GameData in Resources */,
+			1FF7A5DE2396AA2E00AA357F /* launchscreen-landscape.png in Resources */,
+			1FF7A5D62396A56E00AA357F /* launchscreen.png in Resources */,
+			7AD06AF117A901A300B37894 /* InfoPlist.strings in Resources */,
+			7AD06C2817A918BB00B37894 /* MainWindow-iPhone.xib in Resources */,
+			7AD06C2917A918BB00B37894 /* MainWindow.xib in Resources */,
+			7AD06C2A17A918BB00B37894 /* OverlayViewController.xib in Resources */,
+			8A1826131FBB36D5009DA2D8 /* Images.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-/* End PBXResourcesBuildPhase section */
+		/* End PBXResourcesBuildPhase section */
 
 		86ADA387358C7DB9FEC3F7DA /* [CP] Embed Pods Frameworks */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -354,7 +350,7 @@
 			showEnvVarsInLog = 0;
 		};
 
-/* Begin PBXShellScriptBuildPhase section */
+		/* Begin PBXShellScriptBuildPhase section */
 		0CD8200C2673A66C00BB8D73 /* ShellScript */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
@@ -370,11 +366,11 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "# Move GameData folder contents to bundle root so the runner can find game.droid\nif [ -d \"${BUILT_PRODUCTS_DIR}/${PRODUCT_NAME}.app/GameData\" ]; then\n    cp -R \"${BUILT_PRODUCTS_DIR}/${PRODUCT_NAME}.app/GameData/\"* \"${BUILT_PRODUCTS_DIR}/${PRODUCT_NAME}.app/\" 2>/dev/null || true\n    rm -rf \"${BUILT_PRODUCTS_DIR}/${PRODUCT_NAME}.app/GameData\"\nfi\n";
+			shellScript = "";
 		};
-/* End PBXShellScriptBuildPhase section */
+		/* End PBXShellScriptBuildPhase section */
 
-/* Begin PBXSourcesBuildPhase section */
+		/* Begin PBXSourcesBuildPhase section */
 		7AD06ADF17A901A300B37894 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -391,17 +387,17 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-/* End PBXSourcesBuildPhase section */
+		/* End PBXSourcesBuildPhase section */
 
-/* Begin PBXTargetDependency section */
+		/* Begin PBXTargetDependency section */
 		1FBF42E51B4A895400C066FE /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 7AD06AE217A901A300B37894 /* Deltarune */;
 			targetProxy = 1FBF42E41B4A895400C066FE /* PBXContainerItemProxy */;
 		};
-/* End PBXTargetDependency section */
+		/* End PBXTargetDependency section */
 
-/* Begin PBXVariantGroup section */
+		/* Begin PBXVariantGroup section */
 		7AD06AEF17A901A300B37894 /* InfoPlist.strings */ = {
 			isa = PBXVariantGroup;
 			children = (
@@ -410,9 +406,9 @@
 			name = InfoPlist.strings;
 			sourceTree = "<group>";
 		};
-/* End PBXVariantGroup section */
+		/* End PBXVariantGroup section */
 
-/* Begin XCBuildConfiguration section */
+		/* Begin XCBuildConfiguration section */
 		7AD06AFE17A901A400B37894 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -437,7 +433,7 @@
 				GCC_PREPROCESSOR_DEFINITIONS = (
 					"DEBUG=1",
 					"$(inherited)",
-					"YYLLVM=1",
+												"YYLLVM=1",
 				);
 				GCC_SYMBOLS_PRIVATE_EXTERN = NO;
 				GCC_WARN_ABOUT_RETURN_TYPE = YES;
@@ -449,8 +445,8 @@
 				ONLY_ACTIVE_ARCH = YES;
 				OTHER_LDFLAGS = (
 					"-objC",
-					"-all_load",
-					"-fobjc-arc",
+					 "-all_load",
+					 "-fobjc-arc",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "cn.tobyfox.hnd.mubai.cgoat.genouka.deltarune";
 				SDKROOT = iphoneos;
@@ -494,8 +490,8 @@
 				ONLY_ACTIVE_ARCH = NO;
 				OTHER_LDFLAGS = (
 					"-objC",
-					"-all_load",
-					"-fobjc-arc",
+					 "-all_load",
+					 "-fobjc-arc",
 				);
 				VALIDATE_PRODUCT = YES;
 				SYSTEM_HEADER_SEARCH_PATHS = Deltarune;
@@ -522,7 +518,7 @@
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.games";
 				LIBRARY_SEARCH_PATHS = (
 					"$(PROJECT_DIR)/**",
-					"$(inherited)",
+										"$(inherited)",
 				);
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRIP_PNG_TEXT = NO;
@@ -550,7 +546,7 @@
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.games";
 				LIBRARY_SEARCH_PATHS = (
 					"$(PROJECT_DIR)/**",
-					"$(inherited)",
+										"$(inherited)",
 				);
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRIP_PNG_TEXT = NO;
@@ -580,7 +576,7 @@
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(SDKROOT)/Developer/Library/Frameworks",
-					"$(inherited)",
+										  "$(inherited)",
 				);
 				GCC_PREPROCESSOR_DEFINITIONS = (
 					"DEBUG=1",
@@ -597,7 +593,7 @@
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				LIBRARY_SEARCH_PATHS = (
 					"$(PROJECT_DIR)/**",
-					"$(inherited)",
+										"$(inherited)",
 				);
 				MTL_ENABLE_DEBUG_INFO = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -628,6 +624,10 @@
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(SDKROOT)/Developer/Library/Frameworks",
+										  "$(inherited)",
+				);
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
 					"$(inherited)",
 				);
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
@@ -641,7 +641,7 @@
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				LIBRARY_SEARCH_PATHS = (
 					"$(PROJECT_DIR)/**",
-					"$(inherited)",
+										"$(inherited)",
 				);
 				MTL_ENABLE_DEBUG_INFO = NO;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -652,9 +652,9 @@
 			};
 			name = Release;
 		};
-/* End XCBuildConfiguration section */
+		/* End XCBuildConfiguration section */
 
-/* Begin XCConfigurationList section */
+		/* Begin XCConfigurationList section */
 		7AD06ADE17A901A300B37894 /* Build configuration list for PBXProject "Deltarune" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
@@ -664,25 +664,24 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		7AD06B0017A901A400B37894 /* Build configuration list for PBXNativeTarget "Deltarune" */ = {
-			isa = XCConfigurationList;
-			buildConfigurations = (
-				7AD06B0117A901A400B37894 /* Debug */,
-				7AD06B0217A901A400B37894 /* Release */,
-			);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		};
-		7AE2FA5B1A28EA0F0087D33F /* Build configuration list for PBXNativeTarget "Deltarune Tests" */ = {
-			isa = XCConfigurationList;
-			buildConfigurations = (
-				7AE2FA5C1A28EA0F0087D33F /* Debug */,
-				7AE2FA5D1A28EA0F0087D33F /* Release */,
-			);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		};
-/* End XCConfigurationList section */
+		7AD06B0017A901A400B37894 /* Build configuration list for PBXNativeTarget "Deltarune" */;
+		buildConfigurations = (
+			7AD06B0117A901A400B37894 /* Debug */,
+			7AD06B0217A901A400B37894 /* Release */,
+		);
+		defaultConfigurationIsVisible = 0;
+		defaultConfigurationName = Release;
 	};
-	rootObject = 7AD06ADB17A901A300B37894 /* Project object */;
+	7AE2FA5B1A28EA0F0087D33F /* Build configuration list for PBXNativeTarget "Deltarune Tests" */ = {
+		isa = PBXBuildConfigurationList;
+		buildConfigurations = (
+			7AE2FA5C1A28EA0F0087D33F /* Debug */,
+			7AE2FA5D1A28EA0F0087D33F /* Release */,
+		);
+		defaultConfigurationIsVisible = 0;
+		defaultConfigurationName = Release;
+	};
+	/* End XCConfigurationList section */
+};
+rootObject = 7AD06ADB17A901A300B37894 /* Project object */;
 }

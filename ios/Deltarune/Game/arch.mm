@@ -2,118 +2,157 @@
 //  arch.mm
 //  Deltarune
 //
-//  Chapter switching support via select_chapter_N file detection.
-//  On app launch (before main), checks Documents directory for select_chapter_N.
-//  If found, swaps game data files and deletes the trigger file.
+//  Sandbox storage setup for iPadOS Files access:
+//  - Ensures Documents/ and Documents/mus/ exist
+//  - Sets working directory to Documents/ so relative paths (like mus/*.ogg and saves)
+//    resolve inside sandbox storage
+//  - Checks for Documents/game.ios on launch and logs status
+//  - Redirects relative / bundle file opens for game.ios and mus/ into Documents/
 //
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 
-static void applyChapterSwitch(void) {
+static NSString *gDocsDir = nil;
+static NSString *gBundlePath = nil;
+
+static FILE *(*orig_fopen)(const char *__restrict, const char *__restrict) = NULL;
+static int (*orig_open)(const char *, int, ...) = NULL;
+
+static NSString *resolveSandboxPathIfNeeded(const char *rawPath) {
+    if (rawPath == NULL || rawPath[0] == '\0' || gDocsDir == nil) {
+        return nil;
+    }
+
+    NSString *pathStr = [NSString stringWithUTF8String:rawPath];
+    if (pathStr == nil) {
+        return nil;
+    }
+
+    // If path is inside the app bundle, check if a matching override exists in Documents/
+    if (gBundlePath != nil && [pathStr hasPrefix:gBundlePath]) {
+        NSString *rel = [pathStr substringFromIndex:gBundlePath.length];
+        if ([rel hasPrefix:@"/"]) {
+            rel = [rel substringFromIndex:1];
+        }
+        if ([rel isEqualToString:@"game.ios"] || [rel hasPrefix:@"mus/"]) {
+            NSString *candidate = [gDocsDir stringByAppendingPathComponent:rel];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
+                return candidate;
+            }
+        }
+        return nil;
+    }
+
+    // For relative paths targeting game.ios or mus/*, resolve against Documents/
+    if (![pathStr hasPrefix:@"/"]) {
+        NSString *cleanRel = [pathStr hasPrefix:@"./"] ? [pathStr substringFromIndex:2] : pathStr;
+        if ([cleanRel isEqualToString:@"game.ios"] || [cleanRel hasPrefix:@"mus/"]) {
+            return [gDocsDir stringByAppendingPathComponent:cleanRel];
+        }
+    }
+
+    return nil;
+}
+
+static FILE *hooked_fopen(const char *__restrict path, const char *__restrict mode) {
+    if (!orig_fopen) {
+        orig_fopen = (FILE *(*)(const char *__restrict, const char *__restrict))dlsym(RTLD_NEXT, "fopen");
+    }
+    NSString *redirected = resolveSandboxPathIfNeeded(path);
+    const char *targetPath = redirected ? [redirected UTF8String] : path;
+    return orig_fopen(targetPath, mode);
+}
+
+static int hooked_open(const char *path, int oflag, ...) {
+    if (!orig_open) {
+        orig_open = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
+    }
+    NSString *redirected = resolveSandboxPathIfNeeded(path);
+    const char *targetPath = redirected ? [redirected UTF8String] : path;
+
+    if (oflag & O_CREAT) {
+        va_list args;
+        va_start(args, oflag);
+        mode_t mode = (mode_t)va_arg(args, int);
+        va_end(args);
+        return orig_open(targetPath, oflag, mode);
+    }
+    return orig_open(targetPath, oflag);
+}
+
+// dyld interposing entries (effective when symbols are dynamically bound)
+typedef struct {
+    const void *replacement;
+    const void *replacee;
+} InterposeEntry;
+
+__attribute__((used, section("__DATA,__interpose")))
+static const InterposeEntry kInterposeFopen = {
+    (const void *)&hooked_fopen,
+    (const void *)&fopen
+};
+
+__attribute__((used, section("__DATA,__interpose")))
+static const InterposeEntry kInterposeOpen = {
+    (const void *)&hooked_open,
+    (const void *)&open
+};
+
+static void prepareSandboxStorage(void) {
     @autoreleasepool {
         NSArray *docPaths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-        if (docPaths.count == 0) return;
-        NSString *docsDir = docPaths[0];
+        if (docPaths.count == 0) {
+            NSLog(@"[SandboxSetup] ERROR: Could not resolve Documents directory");
+            return;
+        }
+
+        gDocsDir = [docPaths[0] copy];
+        gBundlePath = [[[NSBundle mainBundle] bundlePath] copy];
+
         NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
-
-        // Scan for select_chapter_N files (N = 0-9)
-        NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:@"^select_chapter_(\\d+)$"
-                                                                               options:0
-                                                                                 error:nil];
-        NSArray *docFiles = [fm contentsOfDirectoryAtPath:docsDir error:nil];
-        if (docFiles == nil) return;
-
-        NSString *triggerFile = nil;
-        int chapterNum = -1;
-        for (NSString *fileName in docFiles) {
-            NSTextCheckingResult *match = [regex firstMatchInString:fileName
-                                                            options:0
-                                                              range:NSMakeRange(0, fileName.length)];
-            if (match) {
-                NSRange numRange = [match rangeAtIndex:1];
-                NSString *numStr = [fileName substringWithRange:numRange];
-                int n = [numStr intValue];
-                if (n >= 0 && n <= 9) {
-                    triggerFile = fileName;
-                    chapterNum = n;
-                    break;
-                }
-            }
-        }
-
-        if (triggerFile == nil) return;
-
-        NSLog(@"[ChapterSwitch] Detected %@, switching to chapter %d", triggerFile, chapterNum);
-
-        NSString *gameDroidDest = [docsDir stringByAppendingPathComponent:@"game.droid"];
-        NSString *audioDest = [docsDir stringByAppendingPathComponent:@"audiogroup1.dat"];
-
-        if (chapterNum == 0) {
-            // Chapter 0: revert to bundle defaults by removing overrides in Documents
-            NSError *err = nil;
-            if ([fm fileExistsAtPath:gameDroidDest]) {
-                [fm removeItemAtPath:gameDroidDest error:&err];
-                if (err) NSLog(@"[ChapterSwitch] Failed to remove game.droid: %@", err);
-            }
-            if ([fm fileExistsAtPath:audioDest]) {
-                [fm removeItemAtPath:audioDest error:&err];
-                if (err) NSLog(@"[ChapterSwitch] Failed to remove audiogroup1.dat: %@", err);
-            }
-            NSLog(@"[ChapterSwitch] Reverted to bundle defaults (chapter 0)");
-        } else {
-            // Chapter N (1-9): copy gam{N}.droid -> Documents/game.droid
-            NSString *gamSrcName = [NSString stringWithFormat:@"gam%d.droid", chapterNum];
-            NSString *gamSrcPath = [bundlePath stringByAppendingPathComponent:gamSrcName];
-            if (![fm fileExistsAtPath:gamSrcPath]) {
-                NSLog(@"[ChapterSwitch] ERROR: %@ not found in bundle", gamSrcName);
-            } else {
-                NSError *err = nil;
-                if ([fm fileExistsAtPath:gameDroidDest]) {
-                    [fm removeItemAtPath:gameDroidDest error:nil];
-                }
-                [fm copyItemAtPath:gamSrcPath toPath:gameDroidDest error:&err];
-                if (err) {
-                    NSLog(@"[ChapterSwitch] Failed to copy %@: %@", gamSrcName, err);
-                } else {
-                    NSLog(@"[ChapterSwitch] Copied %@ -> Documents/game.droid", gamSrcName);
-                }
-            }
-
-            // Copy audio{N}roup1.dat -> Documents/audiogroup1.dat
-            NSString *audioSrcName = [NSString stringWithFormat:@"audio%droup1.dat", chapterNum];
-            NSString *audioSrcPath = [bundlePath stringByAppendingPathComponent:audioSrcName];
-            if (![fm fileExistsAtPath:audioSrcPath]) {
-                NSLog(@"[ChapterSwitch] WARNING: %@ not found in bundle, skipping audio", audioSrcName);
-            } else {
-                NSError *err = nil;
-                if ([fm fileExistsAtPath:audioDest]) {
-                    [fm removeItemAtPath:audioDest error:nil];
-                }
-                [fm copyItemAtPath:audioSrcPath toPath:audioDest error:&err];
-                if (err) {
-                    NSLog(@"[ChapterSwitch] Failed to copy %@: %@", audioSrcName, err);
-                } else {
-                    NSLog(@"[ChapterSwitch] Copied %@ -> Documents/audiogroup1.dat", audioSrcName);
-                }
-            }
-        }
-
-        // Delete the trigger file
-        NSString *triggerPath = [docsDir stringByAppendingPathComponent:triggerFile];
         NSError *err = nil;
-        [fm removeItemAtPath:triggerPath error:&err];
-        if (err) {
-            NSLog(@"[ChapterSwitch] Failed to delete trigger file: %@", err);
+
+        // Ensure Documents/ exists
+        if (![fm fileExistsAtPath:gDocsDir]) {
+            if (![fm createDirectoryAtPath:gDocsDir withIntermediateDirectories:YES attributes:nil error:&err]) {
+                NSLog(@"[SandboxSetup] Failed to create Documents directory: %@", err);
+            }
+        }
+
+        // Ensure Documents/mus/ exists for external .ogg files
+        NSString *musDir = [gDocsDir stringByAppendingPathComponent:@"mus"];
+        if (![fm fileExistsAtPath:musDir]) {
+            if (![fm createDirectoryAtPath:musDir withIntermediateDirectories:YES attributes:nil error:&err]) {
+                NSLog(@"[SandboxSetup] Failed to create Documents/mus directory: %@", err);
+            }
+        }
+
+        // Switch working directory to Documents/ so relative paths & saves stay accessible
+        if (chdir([gDocsDir UTF8String]) != 0) {
+            NSLog(@"[SandboxSetup] WARNING: chdir to Documents failed (errno=%d)", errno);
         } else {
-            NSLog(@"[ChapterSwitch] Deleted trigger file %@", triggerFile);
+            NSLog(@"[SandboxSetup] Working directory set to: %@", gDocsDir);
+        }
+
+        // Check for game.ios in Documents/
+        NSString *gameIosPath = [gDocsDir stringByAppendingPathComponent:@"game.ios"];
+        if ([fm fileExistsAtPath:gameIosPath]) {
+            NSLog(@"[SandboxSetup] Found game.ios at %@", gameIosPath);
+        } else {
+            NSLog(@"[SandboxSetup] WARNING: game.ios not found in %@. Place game.ios in the Files app under this app's folder.", gDocsDir);
         }
     }
 }
 
-__attribute__((constructor)) static void chapterSwitchInit(void) {
-    applyChapterSwitch();
+__attribute__((constructor)) static void sandboxStorageInit(void) {
+    prepareSandboxStorage();
 }
 
 void minimalfunction()
