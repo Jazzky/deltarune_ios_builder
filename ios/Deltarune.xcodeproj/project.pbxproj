@@ -664,13 +664,14 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		7AD06B0017A901A400B37894 /* Build configuration list for PBXNativeTarget "Deltarune" */;
-		buildConfigurations = (
-			7AD06B0117A901A400B37894 /* Debug */,
-			7AD06B0217A901A400B37894 /* Release */,
-		);
-		defaultConfigurationIsVisible = 0;
-		defaultConfigurationName = Release;
+		7AD06B0017A901A400B37894 /* Build configuration list for PBXNativeTarget "Deltarune" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				7AD06B0117A901A400B37894 /* Debug */,
+				7AD06B0217A901A400B37894 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
 	};
 	7AE2FA5B1A28EA0F0087D33F /* Build configuration list for PBXNativeTarget "Deltarune Tests" */ = {
 		isa = PBXBuildConfigurationList;
