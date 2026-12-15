@@ -44,6 +44,30 @@ jobs:
           echo "SDKs available:"
           xcodebuild -showsdks | grep -i iphoneos
 
+      - name: Inspect runner library (diagnostic only, never fails the build)
+        continue-on-error: true
+        run: |
+          mkdir -p build
+          LIB="ios/Deltarune/Supporting Files/yoyo_ios_runner_interpreted.xcframework/ios-arm64/libyoyo_interpreted.a"
+          ls -la "$LIB"
+          {
+            echo "=== keyboard / input related defined symbols ==="
+            nm -gU "$LIB" 2>/dev/null | grep -i -E "key|press|hid|gamepad|IO_" | sort -u | head -500
+            echo
+            echo "=== libc file APIs the runner calls directly ==="
+            nm -u "$LIB" 2>/dev/null | grep -E " _(open|fopen|stat|lstat|access|opendir|openat|fstatat|freopen)$" | sort | uniq -c
+          } > build/runner-symbols.txt 2>&1 || true
+          cat build/runner-symbols.txt
+
+      - name: Upload runner symbol dump
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: runner-symbols
+          path: build/runner-symbols.txt
+          if-no-files-found: ignore
+
       - name: List project structure
         run: |
           echo "=== iOS project root ==="

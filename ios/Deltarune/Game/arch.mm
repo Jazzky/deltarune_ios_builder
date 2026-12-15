@@ -1,109 +1,587 @@
 //
 //  arch.mm
-//  Deltarune
+//  Deltarune (iPadOS sideload build)
 //
-//  Sandbox storage setup for iPadOS Files access:
-//  - Ensures Documents/ and Documents/mus/ exist
-//  - Sets working directory to Documents/ so relative paths (like mus/*.ogg and saves)
-//    resolve inside sandbox storage
-//  - Checks for Documents/game.ios on launch and logs status
-//  - Redirects relative / bundle file opens for game.ios and mus/ into Documents/
+//  1. Sandbox storage
+//     Anything you put in the app's Files folder (game.ios, audiogroup*.dat,
+//     mus/*.ogg, lang/, vid/, ...) transparently overrides the (empty) app bundle.
+//     Lookups are made case-insensitively because the iOS file system is
+//     case-sensitive while the Mac/Windows data this game was built on is not.
+//  2. Hardware keyboard (Magic Keyboard)
+//     Key presses are captured at UIApplication level (works without a first
+//     responder) and forwarded to the runner's own view if it handles presses.
+//  3. Diagnostics
+//     Documents/arch_log.txt (visible in the Files app) is rewritten every launch.
+//
+//  This file is compiled WITHOUT ARC (see project settings): keep it MRC-safe.
 //
 
+#import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#include <atomic>
+#include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <mach/mach.h>
+#include <mach/vm_map.h>
+#include <mutex>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
-static NSString *gDocsDir = nil;
-static NSString *gBundlePath = nil;
+// ============================================================================
+// Logging  (Documents/arch_log.txt)
+// ============================================================================
 
-static FILE *(*orig_fopen)(const char *__restrict, const char *__restrict) = NULL;
-static int (*orig_open)(const char *, int, ...) = NULL;
+static int gLogFd = -1;
+static std::atomic<int> gLogLines{0};
+static std::atomic<int> gRedirectLog{0};
+static std::atomic<int> gMissLog{0};
+static std::atomic<int> gOkLog{0};
+static std::atomic<int> gKeyLog{0};
 
-static NSString *resolveSandboxPathIfNeeded(const char *rawPath) {
-    if (rawPath == NULL || rawPath[0] == '\0' || gDocsDir == nil) {
-        return nil;
+static void drLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void drLog(const char *fmt, ...) {
+    int fd = gLogFd;
+    if (fd < 0 || gLogLines.fetch_add(1) >= 1500) {
+        return;
     }
-
-    NSString *pathStr = [NSString stringWithUTF8String:rawPath];
-    if (pathStr == nil) {
-        return nil;
+    char buf[1100];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
+    va_end(ap);
+    if (n <= 0) {
+        return;
     }
-
-    // If path is inside the app bundle, check if a matching override exists in Documents/
-    if (gBundlePath != nil && [pathStr hasPrefix:gBundlePath]) {
-        NSString *rel = [pathStr substringFromIndex:gBundlePath.length];
-        if ([rel hasPrefix:@"/"]) {
-            rel = [rel substringFromIndex:1];
-        }
-        if ([rel isEqualToString:@"game.ios"] || [rel hasPrefix:@"mus/"]) {
-            NSString *candidate = [gDocsDir stringByAppendingPathComponent:rel];
-            if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
-                return candidate;
-            }
-        }
-        return nil;
+    if (n > (int)sizeof(buf) - 2) {
+        n = (int)sizeof(buf) - 2;
     }
-
-    // For relative paths targeting game.ios or mus/*, resolve against Documents/
-    if (![pathStr hasPrefix:@"/"]) {
-        NSString *cleanRel = [pathStr hasPrefix:@"./"] ? [pathStr substringFromIndex:2] : pathStr;
-        if ([cleanRel isEqualToString:@"game.ios"] || [cleanRel hasPrefix:@"mus/"]) {
-            return [gDocsDir stringByAppendingPathComponent:cleanRel];
-        }
-    }
-
-    return nil;
+    buf[n++] = '\n';
+    int savedErrno = errno;
+    ssize_t w = write(fd, buf, (size_t)n);
+    (void)w;
+    errno = savedErrno;
 }
 
-static FILE *hooked_fopen(const char *__restrict path, const char *__restrict mode) {
-    if (!orig_fopen) {
-        orig_fopen = (FILE *(*)(const char *__restrict, const char *__restrict))dlsym(RTLD_NEXT, "fopen");
+// ============================================================================
+// Real libc entry points.
+// Constant-initialised data pointers are bound by dyld at load time and are NOT
+// touched by the GOT rebinding below, so they always reach the real functions.
+// ============================================================================
+
+// They are `volatile` on purpose: otherwise the optimiser folds them into direct calls
+// to open()/stat()/..., which go through the very GOT slots that are rebound below, and
+// every hook would end up calling itself.
+static decltype(&::open) volatile orig_open = ::open;
+static decltype(&::fopen) volatile orig_fopen = ::fopen;
+static decltype(&::stat) volatile orig_stat = ::stat;
+static decltype(&::lstat) volatile orig_lstat = ::lstat;
+static decltype(&::access) volatile orig_access = ::access;
+
+// ============================================================================
+// Sandbox path resolution (pure C/C++: no Foundation/UIKit, unit-tested)
+// ============================================================================
+// ---- BEGIN PURE PATH LOGIC ----
+
+static char gDocsDir[PATH_MAX];
+static char gBundlePrefix[4][PATH_MAX];
+static int gBundlePrefixCount = 0;
+static std::atomic<bool> gPathsReady{false};
+
+// Remember a bundle path (without trailing '/') once.
+static void addBundlePrefix(const char *p) {
+    if (p == NULL || p[0] != '/' || gBundlePrefixCount >= 4) {
+        return;
     }
-    NSString *redirected = resolveSandboxPathIfNeeded(path);
-    const char *targetPath = redirected ? [redirected UTF8String] : path;
-    return orig_fopen(targetPath, mode);
+    size_t len = strlen(p);
+    while (len > 1 && p[len - 1] == '/') {
+        len--;
+    }
+    if (len == 0 || len >= PATH_MAX) {
+        return;
+    }
+    char tmp[PATH_MAX];
+    memcpy(tmp, p, len);
+    tmp[len] = '\0';
+    for (int i = 0; i < gBundlePrefixCount; ++i) {
+        if (strcmp(gBundlePrefix[i], tmp) == 0) {
+            return;
+        }
+    }
+    memcpy(gBundlePrefix[gBundlePrefixCount], tmp, len + 1);
+    gBundlePrefixCount++;
+}
+
+// Registers the bundle path plus its /private/var <-> /var spellings and realpath().
+static void addBundlePathVariants(const char *p) {
+    if (p == NULL || p[0] != '/') {
+        return;
+    }
+    addBundlePrefix(p);
+    char real[PATH_MAX];
+    if (realpath(p, real) != NULL) {
+        addBundlePrefix(real);
+    }
+    if (strncmp(p, "/private/var/", 13) == 0) {
+        addBundlePrefix(p + 8);  // "/var/..."
+    } else if (strncmp(p, "/var/", 5) == 0) {
+        char alt[PATH_MAX];
+        if (snprintf(alt, sizeof(alt), "/private%s", p) < (int)sizeof(alt)) {
+            addBundlePrefix(alt);
+        }
+    }
+}
+
+// Resolves `rel` below `base`, matching every path component case-insensitively if
+// the exact spelling does not exist. Returns true only if the final item exists.
+static bool resolveUnder(const char *base, const char *rel, char *out, size_t outSize) {
+    char cur[PATH_MAX];
+    size_t baseLen = strlen(base);
+    if (baseLen == 0 || baseLen >= sizeof(cur)) {
+        return false;
+    }
+    memcpy(cur, base, baseLen + 1);
+
+    const char *p = rel;
+    int depth = 0;
+    while (*p != '\0') {
+        while (*p == '/') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *end = strchr(p, '/');
+        size_t clen = end ? (size_t)(end - p) : strlen(p);
+        if (clen > NAME_MAX) {
+            return false;
+        }
+        char comp[NAME_MAX + 1];
+        memcpy(comp, p, clen);
+        comp[clen] = '\0';
+        p += clen;
+
+        if (strcmp(comp, ".") == 0) {
+            continue;
+        }
+        if (strcmp(comp, "..") == 0 || ++depth > 16) {
+            return false;
+        }
+
+        char next[PATH_MAX];
+        int n = snprintf(next, sizeof(next), "%s/%s", cur, comp);
+        if (n <= 0 || (size_t)n >= sizeof(next)) {
+            return false;
+        }
+        struct stat st;
+        if (orig_stat(next, &st) != 0) {
+            DIR *d = opendir(cur);
+            if (d == NULL) {
+                return false;
+            }
+            bool found = false;
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL) {
+                if (strcasecmp(e->d_name, comp) == 0) {
+                    n = snprintf(next, sizeof(next), "%s/%s", cur, e->d_name);
+                    found = (n > 0 && (size_t)n < sizeof(next));
+                    break;
+                }
+            }
+            closedir(d);
+            if (!found) {
+                return false;
+            }
+        }
+        size_t nl = strlen(next);
+        memcpy(cur, next, nl + 1);
+    }
+
+    struct stat st;
+    if (depth == 0 || orig_stat(cur, &st) != 0 || strlen(cur) >= outSize) {
+        return false;
+    }
+    memcpy(out, cur, strlen(cur) + 1);
+    return true;
+}
+
+// If `in` points into the app bundle (or is a relative path) and the same relative
+// path exists inside Documents/, writes the Documents path to `out` and returns true.
+static bool redirectPath(const char *in, char *out, size_t outSize) {
+    if (!gPathsReady.load(std::memory_order_acquire) || in == NULL || in[0] == '\0') {
+        return false;
+    }
+    const char *rel = NULL;
+    if (in[0] == '/') {
+        for (int i = 0; i < gBundlePrefixCount && rel == NULL; ++i) {
+            size_t n = strlen(gBundlePrefix[i]);
+            if (strncmp(in, gBundlePrefix[i], n) == 0 && in[n] == '/') {
+                rel = in + n + 1;
+            }
+        }
+        if (rel == NULL) {
+            return false;  // absolute path outside the bundle: leave untouched
+        }
+    } else {
+        rel = in;
+    }
+    for (;;) {
+        if (rel[0] == '.' && rel[1] == '/') {
+            rel += 2;
+        } else if (rel[0] == '/') {
+            rel += 1;
+        } else {
+            break;
+        }
+    }
+    if (rel[0] == '\0' || strlen(rel) > PATH_MAX - 64) {
+        return false;
+    }
+    if (resolveUnder(gDocsDir, rel, out, outSize)) {
+        return true;
+    }
+    // Tolerate the two most common Files-app copy mistakes for music.
+    if (strncasecmp(rel, "mus/", 4) == 0 && rel[4] != '\0') {
+        char alt[PATH_MAX];
+        snprintf(alt, sizeof(alt), "mus/%s", rel);  // Documents/mus/mus/<file>
+        if (resolveUnder(gDocsDir, alt, out, outSize)) {
+            return true;
+        }
+        if (resolveUnder(gDocsDir, rel + 4, out, outSize)) {  // Documents/<file>
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- END PURE PATH LOGIC ----
+
+static bool audioRelated(const char *p) {
+    return p != NULL && (strcasestr(p, "/mus/") != NULL || strncasecmp(p, "mus/", 4) == 0 ||
+                         strcasestr(p, ".ogg") != NULL || strcasestr(p, "audiogroup") != NULL);
+}
+
+// Called after the real call. `err` is errno captured right after it.
+static void traceFileOp(const char *op, const char *in, const char *redirected, bool failed, int err) {
+    if (redirected != NULL) {
+        if (gRedirectLog.fetch_add(1) < 200) {
+            drLog("[redirect] %s %s -> %s (%s errno=%d)", op, in, redirected, failed ? "FAILED" : "ok", failed ? err : 0);
+        }
+    } else if (audioRelated(in)) {
+        if (failed) {
+            if (gMissLog.fetch_add(1) < 200) {
+                drLog("[MISS] %s %s (errno=%d)", op, in, err);
+            }
+        } else if (gOkLog.fetch_add(1) < 60) {
+            drLog("[ok] %s %s", op, in);
+        }
+    }
 }
 
 static int hooked_open(const char *path, int oflag, ...) {
-    if (!orig_open) {
-        orig_open = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
-    }
-    NSString *redirected = resolveSandboxPathIfNeeded(path);
-    const char *targetPath = redirected ? [redirected UTF8String] : path;
-
+    mode_t mode = 0;
     if (oflag & O_CREAT) {
-        va_list args;
-        va_start(args, oflag);
-        mode_t mode = (mode_t)va_arg(args, int);
-        va_end(args);
-        return orig_open(targetPath, oflag, mode);
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
     }
-    return orig_open(targetPath, oflag);
+    char buf[PATH_MAX];
+    bool did = redirectPath(path, buf, sizeof(buf));
+    const char *target = did ? buf : path;
+    int fd = (oflag & O_CREAT) ? orig_open(target, oflag, mode) : orig_open(target, oflag);
+    int e = errno;
+    traceFileOp("open", path, did ? buf : NULL, fd < 0, e);
+    errno = e;
+    return fd;
 }
 
-// dyld interposing entries (effective when symbols are dynamically bound)
+static FILE *hooked_fopen(const char *__restrict path, const char *__restrict mode) {
+    char buf[PATH_MAX];
+    bool did = redirectPath(path, buf, sizeof(buf));
+    FILE *f = orig_fopen(did ? buf : path, mode);
+    int e = errno;
+    traceFileOp("fopen", path, did ? buf : NULL, f == NULL, e);
+    errno = e;
+    return f;
+}
+
+static int hooked_stat(const char *__restrict path, struct stat *__restrict st) {
+    char buf[PATH_MAX];
+    bool did = redirectPath(path, buf, sizeof(buf));
+    int r = orig_stat(did ? buf : path, st);
+    int e = errno;
+    traceFileOp("stat", path, did ? buf : NULL, r != 0, e);
+    errno = e;
+    return r;
+}
+
+static int hooked_lstat(const char *__restrict path, struct stat *__restrict st) {
+    char buf[PATH_MAX];
+    bool did = redirectPath(path, buf, sizeof(buf));
+    int r = orig_lstat(did ? buf : path, st);
+    int e = errno;
+    traceFileOp("lstat", path, did ? buf : NULL, r != 0, e);
+    errno = e;
+    return r;
+}
+
+static int hooked_access(const char *path, int amode) {
+    char buf[PATH_MAX];
+    bool did = redirectPath(path, buf, sizeof(buf));
+    int r = orig_access(did ? buf : path, amode);
+    int e = errno;
+    traceFileOp("access", path, did ? buf : NULL, r != 0, e);
+    errno = e;
+    return r;
+}
+
+// dyld interposing: redirects calls made from system libraries (Foundation, libc's
+// fopen -> open, AudioToolbox, ...). dyld never interposes the image that contains
+// the table, so the runner's own direct calls are covered by the GOT rebinding below.
 typedef struct {
     const void *replacement;
     const void *replacee;
 } InterposeEntry;
 
-__attribute__((used, section("__DATA,__interpose")))
-static const InterposeEntry kInterposeFopen = {
-    (const void *)&hooked_fopen,
-    (const void *)&fopen
+#define DR_INTERPOSE(name)                                                             \
+    __attribute__((used)) static const InterposeEntry kInterpose_##name                \
+        __attribute__((section("__DATA,__interpose"))) = {(const void *)&hooked_##name, \
+                                                          (const void *)&::name}
+
+DR_INTERPOSE(open);
+DR_INTERPOSE(fopen);
+DR_INTERPOSE(stat);
+DR_INTERPOSE(lstat);
+DR_INTERPOSE(access);
+
+// ============================================================================
+// Main-image symbol rebinding.
+// Adapted from facebook/fishhook (BSD 3-Clause), static + single-image.
+//
+// Copyright (c) 2013, Facebook, Inc.  All rights reserved.
+// Redistribution and use in source and binary forms, with or without modification,
+// are permitted provided that the following conditions are met:
+//   * Redistributions of source code must retain the above copyright notice, this
+//     list of conditions and the following disclaimer.
+//   * Redistributions in binary form must reproduce the above copyright notice,
+//     this list of conditions and the following disclaimer in the documentation
+//     and/or other materials provided with the distribution.
+//   * Neither the name Facebook nor the names of its contributors may be used to
+//     endorse or promote products derived from this software without specific
+//     prior written permission.
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+// ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+// WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+// IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
+// INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+// BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+// LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+// OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+// ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+// ============================================================================
+
+struct DrRebinding {
+    const char *name;
+    void *replacement;
 };
 
-__attribute__((used, section("__DATA,__interpose")))
-static const InterposeEntry kInterposeOpen = {
-    (const void *)&hooked_open,
-    (const void *)&open
-};
+typedef struct mach_header_64 dr_mach_header_t;
+typedef struct segment_command_64 dr_segment_command_t;
+typedef struct section_64 dr_section_t;
+typedef struct nlist_64 dr_nlist_t;
+
+static int drRebindSection(const DrRebinding *rebs, size_t nel, dr_section_t *section, intptr_t slide,
+                           dr_nlist_t *symtab, char *strtab, uint32_t *indirect_symtab) {
+    int count = 0;
+    uint32_t *indirect_symbol_indices = indirect_symtab + section->reserved1;
+    void **indirect_symbol_bindings = (void **)((uintptr_t)slide + section->addr);
+
+    for (uint i = 0; i < section->size / sizeof(void *); i++) {
+        uint32_t symtab_index = indirect_symbol_indices[i];
+        if (symtab_index == INDIRECT_SYMBOL_ABS || symtab_index == INDIRECT_SYMBOL_LOCAL ||
+            symtab_index == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) {
+            continue;
+        }
+        uint32_t strtab_offset = symtab[symtab_index].n_un.n_strx;
+        char *symbol_name = strtab + strtab_offset;
+        bool symbol_name_longer_than_1 = symbol_name[0] && symbol_name[1];
+        if (!symbol_name_longer_than_1) {
+            continue;
+        }
+        for (size_t j = 0; j < nel; j++) {
+            if (strcmp(&symbol_name[1], rebs[j].name) == 0) {
+                kern_return_t err = vm_protect(mach_task_self(), (uintptr_t)indirect_symbol_bindings, section->size, 0,
+                                               VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                if (err == KERN_SUCCESS) {
+                    indirect_symbol_bindings[i] = rebs[j].replacement;
+                    count++;
+                }
+                break;
+            }
+        }
+    }
+    return count;
+}
+
+static int drRebindImage(const struct mach_header *header, intptr_t slide, const DrRebinding *rebs, size_t nel) {
+    Dl_info info;
+    if (dladdr(header, &info) == 0) {
+        return 0;
+    }
+
+    dr_segment_command_t *cur_seg_cmd = NULL;
+    dr_segment_command_t *linkedit_segment = NULL;
+    struct symtab_command *symtab_cmd = NULL;
+    struct dysymtab_command *dysymtab_cmd = NULL;
+
+    uintptr_t cur = (uintptr_t)header + sizeof(dr_mach_header_t);
+    for (uint i = 0; i < header->ncmds; i++, cur += cur_seg_cmd->cmdsize) {
+        cur_seg_cmd = (dr_segment_command_t *)cur;
+        if (cur_seg_cmd->cmd == LC_SEGMENT_64) {
+            if (strcmp(cur_seg_cmd->segname, SEG_LINKEDIT) == 0) {
+                linkedit_segment = cur_seg_cmd;
+            }
+        } else if (cur_seg_cmd->cmd == LC_SYMTAB) {
+            symtab_cmd = (struct symtab_command *)cur_seg_cmd;
+        } else if (cur_seg_cmd->cmd == LC_DYSYMTAB) {
+            dysymtab_cmd = (struct dysymtab_command *)cur_seg_cmd;
+        }
+    }
+    if (!symtab_cmd || !dysymtab_cmd || !linkedit_segment || !dysymtab_cmd->nindirectsyms) {
+        return 0;
+    }
+
+    uintptr_t linkedit_base = (uintptr_t)slide + linkedit_segment->vmaddr - linkedit_segment->fileoff;
+    dr_nlist_t *symtab = (dr_nlist_t *)(linkedit_base + symtab_cmd->symoff);
+    char *strtab = (char *)(linkedit_base + symtab_cmd->stroff);
+    uint32_t *indirect_symtab = (uint32_t *)(linkedit_base + dysymtab_cmd->indirectsymoff);
+
+    int total = 0;
+    cur = (uintptr_t)header + sizeof(dr_mach_header_t);
+    for (uint i = 0; i < header->ncmds; i++, cur += cur_seg_cmd->cmdsize) {
+        cur_seg_cmd = (dr_segment_command_t *)cur;
+        if (cur_seg_cmd->cmd == LC_SEGMENT_64) {
+            if (strcmp(cur_seg_cmd->segname, SEG_DATA) != 0 && strcmp(cur_seg_cmd->segname, "__DATA_CONST") != 0) {
+                continue;
+            }
+            for (uint j = 0; j < cur_seg_cmd->nsects; j++) {
+                dr_section_t *sect = (dr_section_t *)(cur + sizeof(dr_segment_command_t)) + j;
+                uint32_t type = sect->flags & SECTION_TYPE;
+                if (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS) {
+                    total += drRebindSection(rebs, nel, sect, slide, symtab, strtab, indirect_symtab);
+                }
+            }
+        }
+    }
+    return total;
+}
+
+static void installMainImageRebinds(void) {
+    const DrRebinding rebs[] = {
+        {"open", (void *)&hooked_open},   {"fopen", (void *)&hooked_fopen}, {"stat", (void *)&hooked_stat},
+        {"lstat", (void *)&hooked_lstat}, {"access", (void *)&hooked_access},
+    };
+    // Image 0 is always the main executable (where the runner static library lives).
+    int n = drRebindImage(_dyld_get_image_header(0), _dyld_get_image_vmaddr_slide(0), rebs,
+                          sizeof(rebs) / sizeof(rebs[0]));
+    drLog("[setup] main-image GOT slots rebound: %d", n);
+}
+
+#define DR_FIX_ORIG(fn)                                                                      \
+    do {                                                                                     \
+        if ((void *)orig_##fn == (void *)hooked_##fn) {                                      \
+            void *p = dlsym(RTLD_NEXT, #fn);                                                 \
+            if (p != NULL && p != (void *)hooked_##fn) {                                     \
+                orig_##fn = (decltype(orig_##fn))p;                                          \
+            } else {                                                                         \
+                drLog("[setup] WARNING: cannot resolve the real " #fn);                      \
+            }                                                                                \
+        }                                                                                    \
+    } while (0)
+
+// ============================================================================
+// Sandbox setup
+// ============================================================================
+
+static void logDirSummary(const char *label, const char *dir) {
+    DIR *d = opendir(dir);
+    if (d == NULL) {
+        drLog("[setup] %s: cannot open %s (errno=%d)", label, dir, errno);
+        return;
+    }
+    int total = 0, oggs = 0;
+    char first[5][NAME_MAX + 1];
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') {
+            continue;
+        }
+        if (total < 5) {
+            strlcpy(first[total], e->d_name, sizeof(first[total]));
+        }
+        total++;
+        size_t l = strlen(e->d_name);
+        if (l > 4 && strcasecmp(e->d_name + l - 4, ".ogg") == 0) {
+            oggs++;
+        }
+    }
+    closedir(d);
+    drLog("[setup] %s: %d entries, %d .ogg", label, total, oggs);
+    for (int i = 0; i < total && i < 5; ++i) {
+        drLog("[setup]   %s", first[i]);
+    }
+}
+
+static void logDocsInventory(void) {
+    char p[PATH_MAX];
+    struct stat st;
+    snprintf(p, sizeof(p), "%s/game.ios", gDocsDir);
+    if (orig_stat(p, &st) == 0) {
+        drLog("[setup] game.ios present, %lld bytes", (long long)st.st_size);
+    } else {
+        drLog("[setup] WARNING: game.ios NOT found in Documents/");
+    }
+    DIR *d = opendir(gDocsDir);
+    if (d != NULL) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            size_t l = strlen(e->d_name);
+            if (strncasecmp(e->d_name, "audiogroup", 10) == 0 || (l > 4 && strcasecmp(e->d_name + l - 4, ".dat") == 0)) {
+                drLog("[setup] found %s", e->d_name);
+            }
+        }
+        closedir(d);
+    }
+    snprintf(p, sizeof(p), "%s/mus", gDocsDir);
+    logDirSummary("Documents/mus", p);
+    snprintf(p, sizeof(p), "%s/mus/mus", gDocsDir);
+    if (orig_stat(p, &st) == 0) {
+        drLog("[setup] NOTE: Documents/mus/mus exists (folder copied inside folder); handled automatically");
+    }
+    snprintf(p, sizeof(p), "%s/lang", gDocsDir);
+    if (orig_stat(p, &st) != 0) {
+        drLog("[setup] note: no Documents/lang folder");
+    }
+}
 
 static void prepareSandboxStorage(void) {
     @autoreleasepool {
@@ -112,49 +590,372 @@ static void prepareSandboxStorage(void) {
             NSLog(@"[SandboxSetup] ERROR: Could not resolve Documents directory");
             return;
         }
-
-        gDocsDir = [docPaths[0] copy];
-        gBundlePath = [[[NSBundle mainBundle] bundlePath] copy];
+        NSString *docs = docPaths[0];
+        if (docs.length == 0 || docs.length >= PATH_MAX - 64) {
+            return;
+        }
+        strlcpy(gDocsDir, [docs fileSystemRepresentation], sizeof(gDocsDir));
 
         NSFileManager *fm = [NSFileManager defaultManager];
         NSError *err = nil;
-
-        // Ensure Documents/ exists
-        if (![fm fileExistsAtPath:gDocsDir]) {
-            if (![fm createDirectoryAtPath:gDocsDir withIntermediateDirectories:YES attributes:nil error:&err]) {
+        if (![fm fileExistsAtPath:docs]) {
+            if (![fm createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:&err]) {
                 NSLog(@"[SandboxSetup] Failed to create Documents directory: %@", err);
             }
         }
-
-        // Ensure Documents/mus/ exists for external .ogg files
-        NSString *musDir = [gDocsDir stringByAppendingPathComponent:@"mus"];
+        NSString *musDir = [docs stringByAppendingPathComponent:@"mus"];
         if (![fm fileExistsAtPath:musDir]) {
             if (![fm createDirectoryAtPath:musDir withIntermediateDirectories:YES attributes:nil error:&err]) {
                 NSLog(@"[SandboxSetup] Failed to create Documents/mus directory: %@", err);
             }
         }
 
-        // Switch working directory to Documents/ so relative paths & saves stay accessible
-        if (chdir([gDocsDir UTF8String]) != 0) {
+        // Log file (opened with the real open(); rewritten every launch).
+        char logPath[PATH_MAX];
+        snprintf(logPath, sizeof(logPath), "%s/arch_log.txt", gDocsDir);
+        gLogFd = orig_open(logPath, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+
+        if (chdir(gDocsDir) != 0) {
             NSLog(@"[SandboxSetup] WARNING: chdir to Documents failed (errno=%d)", errno);
-        } else {
-            NSLog(@"[SandboxSetup] Working directory set to: %@", gDocsDir);
         }
 
-        // Check for game.ios in Documents/
-        NSString *gameIosPath = [gDocsDir stringByAppendingPathComponent:@"game.ios"];
-        if ([fm fileExistsAtPath:gameIosPath]) {
-            NSLog(@"[SandboxSetup] Found game.ios at %@", gameIosPath);
-        } else {
-            NSLog(@"[SandboxSetup] WARNING: game.ios not found in %@. Place game.ios in the Files app under this app's folder.", gDocsDir);
+        NSBundle *mb = [NSBundle mainBundle];
+        addBundlePathVariants([[mb bundlePath] fileSystemRepresentation]);
+        addBundlePathVariants([[mb resourcePath] fileSystemRepresentation]);
+
+        drLog("[setup] iOS %s", [[[UIDevice currentDevice] systemVersion] UTF8String]);
+        drLog("[setup] Documents = %s", gDocsDir);
+        for (int i = 0; i < gBundlePrefixCount; ++i) {
+            drLog("[setup] bundle prefix %d = %s", i, gBundlePrefix[i]);
+        }
+        logDocsInventory();
+
+        gPathsReady.store(true, std::memory_order_release);
+        NSLog(@"[SandboxSetup] Ready. Documents=%s (see arch_log.txt)", gDocsDir);
+    }
+}
+
+// ============================================================================
+// Magic Keyboard
+// ============================================================================
+
+namespace {
+constexpr size_t kMaxHidUsage = 256;
+
+struct KeyState {
+    bool down = false;
+    bool pressedEdge = false;
+    bool releasedEdge = false;
+};
+
+std::mutex gKeyMutex;
+KeyState gKeys[kMaxHidUsage];
+}  // namespace
+
+static void recordKey(long usage, bool isDown) {
+    if (usage < 0 || (size_t)usage >= kMaxHidUsage) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(gKeyMutex);
+    KeyState &s = gKeys[usage];
+    if (isDown) {
+        if (!s.down) {
+            s.pressedEdge = true;
+        }
+        s.down = true;
+    } else {
+        if (s.down) {
+            s.releasedEdge = true;
+        }
+        s.down = false;
+    }
+}
+
+static void clearAllKeys(void) {
+    std::lock_guard<std::mutex> lock(gKeyMutex);
+    for (size_t i = 0; i < kMaxHidUsage; ++i) {
+        if (gKeys[i].down) {
+            gKeys[i].releasedEdge = true;
+        }
+        gKeys[i].down = false;
+    }
+}
+
+// The runner's own objects, reached through the app delegate (declared in
+// include/libyoyo/iPad_RunnerAppDelegate.h). Only returned if they override `sel`.
+static UIResponder *runnerPressTarget(SEL sel) {
+    id delegate = [UIApplication sharedApplication].delegate;
+    if (delegate == nil) {
+        return nil;
+    }
+    IMP base = class_getMethodImplementation([UIResponder class], sel);
+    NSString *props[2] = {@"glView", @"runnerViewController"};
+    for (int i = 0; i < 2; ++i) {
+        SEL getter = NSSelectorFromString(props[i]);
+        if (![delegate respondsToSelector:getter]) {
+            continue;
+        }
+        id obj = [delegate performSelector:getter];
+        if (![obj isKindOfClass:[UIResponder class]]) {
+            continue;
+        }
+        if (class_getMethodImplementation([obj class], sel) != base && ![(UIResponder *)obj isFirstResponder]) {
+            return (UIResponder *)obj;
+        }
+    }
+    return nil;
+}
+
+static void processPressesEvent(UIPressesEvent *event) {
+    if (@available(iOS 13.4, *)) {
+        NSMutableSet *began = [NSMutableSet set];
+        NSMutableSet *ended = [NSMutableSet set];
+        NSMutableSet *cancelled = [NSMutableSet set];
+        for (UIPress *press in event.allPresses) {
+            UIKey *key = press.key;
+            if (key == nil) {
+                continue;
+            }
+            long usage = (long)key.keyCode;
+            switch (press.phase) {
+                case UIPressPhaseBegan:
+                    recordKey(usage, true);
+                    [began addObject:press];
+                    break;
+                case UIPressPhaseEnded:
+                    recordKey(usage, false);
+                    [ended addObject:press];
+                    break;
+                case UIPressPhaseCancelled:
+                    recordKey(usage, false);
+                    [cancelled addObject:press];
+                    break;
+                default:
+                    break;
+            }
+            if (gKeyLog.fetch_add(1) < 100) {
+                drLog("[key] usage=0x%02lx phase=%ld type=%ld", usage, (long)press.phase, (long)press.type);
+            }
+        }
+        // Forward to the runner's view if it handles presses but is not first responder.
+        if (began.count > 0) {
+            UIResponder *t = runnerPressTarget(@selector(pressesBegan:withEvent:));
+            if (t != nil) {
+                [t pressesBegan:began withEvent:event];
+            }
+        }
+        if (ended.count > 0) {
+            UIResponder *t = runnerPressTarget(@selector(pressesEnded:withEvent:));
+            if (t != nil) {
+                [t pressesEnded:ended withEvent:event];
+            }
+        }
+        if (cancelled.count > 0) {
+            UIResponder *t = runnerPressTarget(@selector(pressesCancelled:withEvent:));
+            if (t != nil) {
+                [t pressesCancelled:cancelled withEvent:event];
+            }
         }
     }
 }
 
-__attribute__((constructor)) static void sandboxStorageInit(void) {
-    prepareSandboxStorage();
+static IMP gOrigSendEvent = NULL;
+
+static void swizzled_sendEvent(id self, SEL _cmd, UIEvent *event) {
+    if (event.type == UIEventTypePresses && [event isKindOfClass:[UIPressesEvent class]]) {
+        processPressesEvent((UIPressesEvent *)event);
+    }
+    if (gOrigSendEvent != NULL) {
+        ((void (*)(id, SEL, UIEvent *))gOrigSendEvent)(self, _cmd, event);
+    }
 }
 
-void minimalfunction()
-{
+// GCKeyboard (iOS 14+) as a second capture path. Looked up at run time so the app
+// has no link-time dependency on GameController.
+static void installGCKeyboardHandler(void) {
+    Class cls = NSClassFromString(@"GCKeyboard");
+    if (cls == Nil) {
+        dlopen("/System/Library/Frameworks/GameController.framework/GameController", RTLD_LAZY);
+        cls = NSClassFromString(@"GCKeyboard");
+    }
+    SEL sCoalesced = NSSelectorFromString(@"coalescedKeyboard");
+    if (cls == Nil || ![cls respondsToSelector:sCoalesced]) {
+        return;
+    }
+    id kb = ((id(*)(id, SEL))objc_msgSend)((id)cls, sCoalesced);
+    SEL sInput = NSSelectorFromString(@"keyboardInput");
+    if (kb == nil || ![kb respondsToSelector:sInput]) {
+        return;
+    }
+    id input = ((id(*)(id, SEL))objc_msgSend)(kb, sInput);
+    SEL sSet = NSSelectorFromString(@"setKeyChangedHandler:");
+    if (input == nil || ![input respondsToSelector:sSet]) {
+        return;
+    }
+    void (^handler)(id, id, long, BOOL) = ^(id keyboardInput, id key, long keyCode, BOOL pressed) {
+        (void)keyboardInput;
+        (void)key;
+        recordKey(keyCode, pressed != NO);
+    };
+    ((void (*)(id, SEL, id))objc_msgSend)(input, sSet, [[handler copy] autorelease]);
+    drLog("[setup] GCKeyboard handler installed");
+}
+
+// Writes what the runner's Objective-C classes look like, so key injection can be
+// targeted exactly if forwarding alone is not enough.
+static void logRunnerKeyInfo(void) {
+    Class ev = objc_getClass("EAGLView");
+    if (ev == Nil) {
+        drLog("[runner] EAGLView class not found");
+        return;
+    }
+    const char *image = class_getImageName(ev);
+    drLog("[runner] image: %s", image ? image : "?");
+    drLog("[runner] EAGLView conforms to UIKeyInput: %d", (int)class_conformsToProtocol(ev, @protocol(UIKeyInput)));
+    if (image == NULL) {
+        return;
+    }
+    unsigned int nClasses = 0;
+    const char **names = objc_copyClassNamesForImage(image, &nClasses);
+    drLog("[runner] %u Objective-C classes in the executable", nClasses);
+    static const char *kw[] = {"key", "press", "input", "text", "gamepad", "controller", "responder", "hid", "virtual"};
+    int lines = 0;
+    for (unsigned int i = 0; i < nClasses && lines < 400; ++i) {
+        Class c = objc_getClass(names[i]);
+        if (c == Nil) {
+            continue;
+        }
+        unsigned int nm = 0;
+        Method *ms = class_copyMethodList(c, &nm);
+        bool header = false;
+        for (unsigned int m = 0; m < nm && lines < 400; ++m) {
+            const char *sel = sel_getName(method_getName(ms[m]));
+            bool hit = false;
+            for (size_t k = 0; k < sizeof(kw) / sizeof(kw[0]); ++k) {
+                if (strcasestr(sel, kw[k]) != NULL) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) {
+                if (!header) {
+                    drLog("[runner] class %s", names[i]);
+                    header = true;
+                    lines++;
+                }
+                drLog("[runner]    -%s", sel);
+                lines++;
+            }
+        }
+        free(ms);
+    }
+    free(names);
+}
+
+static void logAudioSession(void) {
+    AVAudioSession *s = [AVAudioSession sharedInstance];
+    drLog("[audio] category=%s mode=%s otherAudioPlaying=%d outputVolume=%.2f",
+          [s.category UTF8String], [s.mode UTF8String], (int)s.isOtherAudioPlaying, (double)s.outputVolume);
+}
+
+static void installKeyboardSupport(void) {
+    Method m = class_getInstanceMethod([UIApplication class], @selector(sendEvent:));
+    if (m != NULL) {
+        gOrigSendEvent = method_getImplementation(m);
+        method_setImplementation(m, (IMP)swizzled_sendEvent);
+        drLog("[setup] UIApplication sendEvent: hook installed");
+    }
+
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    static std::atomic<bool> infoLogged{false};
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    installGCKeyboardHandler();
+                    if (!infoLogged.exchange(true)) {
+                        logAudioSession();
+                        logRunnerKeyInfo();
+                    }
+                }];
+    [nc addObserverForName:@"GCKeyboardDidConnectNotification"
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    installGCKeyboardHandler();
+                }];
+    [nc addObserverForName:UIApplicationWillResignActiveNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    clearAllKeys();  // never leave a key "stuck" when losing focus
+                }];
+}
+
+extern "C" {
+
+// Returns 1 if the given HID usage (e.g. 0x1D = Z, 0x50 = Left Arrow) is held down.
+double dr_keyboard_is_down(double hidCode) {
+    int idx = (int)hidCode;
+    if (idx < 0 || (size_t)idx >= kMaxHidUsage) {
+        return 0.0;
+    }
+    std::lock_guard<std::mutex> lock(gKeyMutex);
+    return gKeys[idx].down ? 1.0 : 0.0;
+}
+
+// Returns 1 once per up -> down transition.
+double dr_keyboard_was_pressed(double hidCode) {
+    int idx = (int)hidCode;
+    if (idx < 0 || (size_t)idx >= kMaxHidUsage) {
+        return 0.0;
+    }
+    std::lock_guard<std::mutex> lock(gKeyMutex);
+    bool edge = gKeys[idx].pressedEdge;
+    gKeys[idx].pressedEdge = false;
+    return edge ? 1.0 : 0.0;
+}
+
+// Returns 1 once per down -> up transition.
+double dr_keyboard_was_released(double hidCode) {
+    int idx = (int)hidCode;
+    if (idx < 0 || (size_t)idx >= kMaxHidUsage) {
+        return 0.0;
+    }
+    std::lock_guard<std::mutex> lock(gKeyMutex);
+    bool edge = gKeys[idx].releasedEdge;
+    gKeys[idx].releasedEdge = false;
+    return edge ? 1.0 : 0.0;
+}
+
+double dr_keyboard_clear_edges(void) {
+    std::lock_guard<std::mutex> lock(gKeyMutex);
+    for (size_t i = 0; i < kMaxHidUsage; ++i) {
+        gKeys[i].pressedEdge = false;
+        gKeys[i].releasedEdge = false;
+    }
+    return 1.0;
+}
+
+}  // extern "C"
+
+__attribute__((constructor)) static void sandboxStorageInit(void) {
+    @autoreleasepool {
+        prepareSandboxStorage();
+        DR_FIX_ORIG(open);
+        DR_FIX_ORIG(fopen);
+        DR_FIX_ORIG(stat);
+        DR_FIX_ORIG(lstat);
+        DR_FIX_ORIG(access);
+        installMainImageRebinds();
+        installKeyboardSupport();
+    }
+}
+
+// Keep EXACTLY this C++-linkage form: it is what the previously working builds
+// exported (mangled name). Do not wrap it in extern "C".
+void minimalfunction() {
 }
