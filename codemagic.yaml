@@ -1,0 +1,73 @@
+workflows:
+  build-unsigned-ipa:
+    name: Build Unsigned IPA (Deltarune)
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    triggering:
+      events:
+        - push
+        - pull_request
+      branch_patterns:
+        - pattern: master
+          include: true
+          source: true
+        - pattern: main
+          include: true
+          source: true
+      cancel_previous_builds: true
+    scripts:
+      - name: Verify Git LFS objects
+        script: |
+          set -e
+          git lfs install
+          git lfs ls-files
+          git lfs pull
+
+      - name: Show build environment
+        script: |
+          echo "Xcode path: $(xcode-select -p)"
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos || true
+
+      - name: Build Deltarune.app (unsigned)
+        script: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild \
+            -project "ios/Deltarune.xcodeproj" \
+            -scheme "Deltarune" \
+            -configuration "Release" \
+            -sdk "iphoneos" \
+            -destination "generic/platform=ios" \
+            -derivedDataPath "build/derivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            COMPRESS_PNG_FILES=NO \
+            STRIP_PNG_TEXT=NO \
+            build | tee build/build.log
+
+          APP_PATH=$(find "build/derivedData/Build/Products/Release-iphoneos" -name "Deltarune.app" -type d | head -1)
+          if [ -z "$APP_PATH" ]; then
+            echo "BUILD FAILED: Deltarune.app not found"
+            tail -50 build/build.log
+            exit 1
+          fi
+          echo "Built app at: $APP_PATH"
+
+      - name: Package unsigned IPA
+        script: |
+          set -euo pipefail
+          APP_PATH=$(find "build/derivedData/Build/Products/Release-iphoneos" -name "Deltarune.app" -type d | head -1)
+          IPA_DIR="$(pwd)/build/ipa"
+          rm -rf "$IPA_DIR"
+          mkdir -p "$IPA_DIR/Payload"
+          cp -R "$APP_PATH" "$IPA_DIR/Payload/"
+          (cd "$IPA_DIR" && zip -r -q "Deltarune-unsigned.ipa" Payload/)
+          ls -lh "$IPA_DIR/Deltarune-unsigned.ipa"
+    artifacts:
+      - build/ipa/Deltarune-unsigned.ipa
+      - build/build.log
