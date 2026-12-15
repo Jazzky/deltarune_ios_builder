@@ -652,12 +652,13 @@ std::mutex gKeyMutex;
 KeyState gKeys[kMaxHidUsage];
 }  // namespace
 
-static void recordKey(long usage, bool isDown) {
+static bool recordKey(long usage, bool isDown) {
     if (usage < 0 || (size_t)usage >= kMaxHidUsage) {
-        return;
+        return false;
     }
     std::lock_guard<std::mutex> lock(gKeyMutex);
     KeyState &s = gKeys[usage];
+    bool changed = (s.down != isDown);
     if (isDown) {
         if (!s.down) {
             s.pressedEdge = true;
@@ -669,6 +670,7 @@ static void recordKey(long usage, bool isDown) {
         }
         s.down = false;
     }
+    return changed;
 }
 
 static void clearAllKeys(void) {
@@ -678,6 +680,184 @@ static void clearAllKeys(void) {
             gKeys[i].releasedEdge = true;
         }
         gKeys[i].down = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// iCade bridge.
+// The runner ships an `iCadeReaderView` (an arcade-stick accessory that looks like a
+// Bluetooth keyboard and sends fixed letters). The runner already turns those letters
+// into gamepad input, which Deltarune reads. So each Magic Keyboard key is translated
+// into the matching iCade "on"/"off" letter and fed to that view's -insertText:.
+// ---------------------------------------------------------------------------
+
+// Standard iCade protocol. Input index: 0 up, 1 right, 2 down, 3 left, 4..11 = buttons A..H.
+static const char kICadeOn[] = "wdxayhujikol";
+static const char kICadeOff[] = "eczqtrfnmpgv";
+
+struct ICadeKey {
+    long usage;  // USB HID keyboard usage
+    int input;   // index into kICadeOn / kICadeOff
+};
+// Edit this table to change the layout.
+static const ICadeKey kICadeKeys[] = {
+    {0x52, 0},  // Up arrow      -> up
+    {0x4F, 1},  // Right arrow   -> right
+    {0x51, 2},  // Down arrow    -> down
+    {0x50, 3},  // Left arrow    -> left
+    {0x1D, 4},  // Z             -> button A (confirm)
+    {0x28, 4},  // Return        -> button A (confirm)
+    {0x1B, 5},  // X             -> button B (cancel)
+    {0xE1, 5},  // Left Shift    -> button B (cancel)
+    {0xE5, 5},  // Right Shift   -> button B (cancel)
+    {0x06, 6},  // C             -> button C (menu)
+    {0xE0, 6},  // Left Ctrl     -> button C (menu)
+    {0xE4, 6},  // Right Ctrl    -> button C (menu)
+    {0x29, 7},  // Escape        -> button D
+};
+static int gICadeHeld[12];  // how many mapped keys currently hold each input (main thread only)
+static id gICadeView = nil;
+static std::atomic<int> gICadeLog{0};
+
+static id findInViews(UIView *v, Class cls, int depth) {
+    if (v == nil || depth > 16) {
+        return nil;
+    }
+    if ([v isKindOfClass:cls]) {
+        return v;
+    }
+    for (UIView *sub in v.subviews) {
+        id r = findInViews(sub, cls, depth + 1);
+        if (r != nil) {
+            return r;
+        }
+    }
+    return nil;
+}
+
+static id findInIvars(id obj, Class cls) {
+    if (obj == nil) {
+        return nil;
+    }
+    for (Class c = [obj class]; c != Nil && c != [NSObject class]; c = class_getSuperclass(c)) {
+        unsigned int n = 0;
+        Ivar *ivars = class_copyIvarList(c, &n);
+        for (unsigned int i = 0; i < n; ++i) {
+            const char *enc = ivar_getTypeEncoding(ivars[i]);
+            if (enc != NULL && enc[0] == '@') {
+                id o = object_getIvar(obj, ivars[i]);
+                if (o != nil && [o isKindOfClass:cls]) {
+                    free(ivars);
+                    return o;
+                }
+            }
+        }
+        free(ivars);
+    }
+    return nil;
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static id findICadeView(void) {
+    if (gICadeView != nil) {
+        return gICadeView;
+    }
+    Class cls = objc_getClass("iCadeReaderView");
+    if (cls == Nil) {
+        return nil;
+    }
+    id found = nil;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        found = findInViews(w, cls, 0);
+        if (found != nil) {
+            break;
+        }
+    }
+    if (found == nil) {
+        id delegate = [UIApplication sharedApplication].delegate;
+        id vc = nil;
+        SEL g = NSSelectorFromString(@"runnerViewController");
+        if (delegate != nil && [delegate respondsToSelector:g]) {
+            vc = [delegate performSelector:g];
+        }
+        SEL gv = NSSelectorFromString(@"glView");
+        id gl = (delegate != nil && [delegate respondsToSelector:gv]) ? [delegate performSelector:gv] : nil;
+        id candidates[3] = {delegate, vc, gl};
+        for (int i = 0; i < 3 && found == nil; ++i) {
+            found = findInIvars(candidates[i], cls);
+        }
+    }
+    if (found != nil) {
+        gICadeView = [found retain];
+        drLog("[icade] iCadeReaderView found: %p isFirstResponder=%d", (void *)found,
+              (int)[(UIResponder *)found isFirstResponder]);
+    } else if (gICadeLog.fetch_add(1) < 3) {
+        drLog("[icade] iCadeReaderView instance NOT found yet");
+    }
+    return found;
+}
+#pragma clang diagnostic pop
+
+static void icadeSend(char c) {
+    id v = findICadeView();
+    if (v == nil) {
+        return;
+    }
+    NSString *str = [NSString stringWithFormat:@"%c", c];
+    ((void (*)(id, SEL, id))objc_msgSend)(v, @selector(insertText:), str);
+    // The reader cycles first-responder status internally; if it ends up as first
+    // responder, physical letters would also be typed into it. Never allow that.
+    if ([(UIResponder *)v isFirstResponder]) {
+        [(UIResponder *)v resignFirstResponder];
+    }
+    if (gICadeLog.fetch_add(1) < 120) {
+        drLog("[icade] sent '%c'", c);
+    }
+}
+
+static void icadeKeyChanged(long usage, bool down) {
+    for (size_t i = 0; i < sizeof(kICadeKeys) / sizeof(kICadeKeys[0]); ++i) {
+        if (kICadeKeys[i].usage != usage) {
+            continue;
+        }
+        int in = kICadeKeys[i].input;
+        if (down) {
+            if (gICadeHeld[in]++ == 0) {
+                icadeSend(kICadeOn[in]);
+            }
+        } else if (gICadeHeld[in] > 0) {
+            if (--gICadeHeld[in] == 0) {
+                icadeSend(kICadeOff[in]);
+            }
+        }
+    }
+}
+
+static void icadeReleaseAll(void) {
+    for (int in = 0; in < 12; ++in) {
+        if (gICadeHeld[in] > 0) {
+            gICadeHeld[in] = 0;
+            icadeSend(kICadeOff[in]);
+        }
+    }
+}
+
+static void runOnMain(void (^block)(void)) {
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), block);
+    }
+}
+
+// Single entry point for every captured key transition. UIKit presses and GCKeyboard
+// both report here; only real state changes are forwarded, so nothing is sent twice.
+static void keyChanged(long usage, bool down) {
+    if (recordKey(usage, down)) {
+        runOnMain(^{
+            icadeKeyChanged(usage, down);
+        });
     }
 }
 
@@ -719,15 +899,15 @@ static void processPressesEvent(UIPressesEvent *event) {
             long usage = (long)key.keyCode;
             switch (press.phase) {
                 case UIPressPhaseBegan:
-                    recordKey(usage, true);
+                    keyChanged(usage, true);
                     [began addObject:press];
                     break;
                 case UIPressPhaseEnded:
-                    recordKey(usage, false);
+                    keyChanged(usage, false);
                     [ended addObject:press];
                     break;
                 case UIPressPhaseCancelled:
-                    recordKey(usage, false);
+                    keyChanged(usage, false);
                     [cancelled addObject:press];
                     break;
                 default:
@@ -795,7 +975,10 @@ static void installGCKeyboardHandler(void) {
     void (^handler)(id, id, long, BOOL) = ^(id keyboardInput, id key, long keyCode, BOOL pressed) {
         (void)keyboardInput;
         (void)key;
-        recordKey(keyCode, pressed != NO);
+        if (gKeyLog.fetch_add(1) < 100) {
+            drLog("[key/GC] code=0x%02lx pressed=%d", keyCode, (int)pressed);
+        }
+        keyChanged(keyCode, pressed != NO);
     };
     ((void (*)(id, SEL, id))objc_msgSend)(input, sSet, [[handler copy] autorelease]);
     drLog("[setup] GCKeyboard handler installed");
@@ -892,6 +1075,9 @@ static void installKeyboardSupport(void) {
                 usingBlock:^(NSNotification *note) {
                     (void)note;
                     clearAllKeys();  // never leave a key "stuck" when losing focus
+                    runOnMain(^{
+                        icadeReleaseAll();
+                    });
                 }];
 }
 
