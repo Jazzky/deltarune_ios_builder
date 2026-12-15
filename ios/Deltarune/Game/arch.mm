@@ -271,6 +271,23 @@ static bool redirectPath(const char *in, char *out, size_t outSize) {
     return false;
 }
 
+// True for relative paths and for paths inside the app bundle.
+static bool isBundleOrRelative(const char *in) {
+    if (in == NULL || in[0] == '\0') {
+        return false;
+    }
+    if (in[0] != '/') {
+        return true;
+    }
+    for (int i = 0; i < gBundlePrefixCount; ++i) {
+        size_t n = strlen(gBundlePrefix[i]);
+        if (strncmp(in, gBundlePrefix[i], n) == 0 && (in[n] == '/' || in[n] == '\0')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // ---- END PURE PATH LOGIC ----
 
 static bool audioRelated(const char *p) {
@@ -278,20 +295,35 @@ static bool audioRelated(const char *p) {
                          strcasestr(p, ".ogg") != NULL || strcasestr(p, "audiogroup") != NULL);
 }
 
+static bool dataRelated(const char *p) {
+    return p != NULL && (strcasestr(p, ".ios") != NULL || strcasestr(p, ".dat") != NULL ||
+                         strcasestr(p, ".droid") != NULL || strcasestr(p, ".win") != NULL ||
+                         strcasestr(p, "chapter") != NULL);
+}
+
+static std::atomic<int> gMissAnyLog{0};
+static std::atomic<int> gDataLog{0};
+
 // Called after the real call. `err` is errno captured right after it.
 static void traceFileOp(const char *op, const char *in, const char *redirected, bool failed, int err) {
     if (redirected != NULL) {
-        if (gRedirectLog.fetch_add(1) < 200) {
+        if (gRedirectLog.fetch_add(1) < 250) {
             drLog("[redirect] %s %s -> %s (%s errno=%d)", op, in, redirected, failed ? "FAILED" : "ok", failed ? err : 0);
         }
-    } else if (audioRelated(in)) {
-        if (failed) {
+    } else if (failed) {
+        if (audioRelated(in)) {
             if (gMissLog.fetch_add(1) < 200) {
                 drLog("[MISS] %s %s (errno=%d)", op, in, err);
             }
-        } else if (gOkLog.fetch_add(1) < 60) {
+        } else if (isBundleOrRelative(in) && strcmp(in, ".") != 0 && gMissAnyLog.fetch_add(1) < 300) {
+            drLog("[MISS-any] %s %s (errno=%d)", op, in, err);
+        }
+    } else if (audioRelated(in)) {
+        if (gOkLog.fetch_add(1) < 60) {
             drLog("[ok] %s %s", op, in);
         }
+    } else if (dataRelated(in) && gDataLog.fetch_add(1) < 150) {
+        drLog("[data] %s %s", op, in);
     }
 }
 
@@ -583,6 +615,54 @@ static void logDocsInventory(void) {
     }
 }
 
+static void logDocsTree(void) {
+    DIR *d = opendir(gDocsDir);
+    if (d == NULL) {
+        return;
+    }
+    int shown = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL && shown < 80) {
+        if (e->d_name[0] == '.') {
+            continue;
+        }
+        shown++;
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "%s/%s", gDocsDir, e->d_name);
+        struct stat st;
+        if (orig_stat(p, &st) != 0) {
+            continue;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            drLog("[docs] file %s (%lld bytes)", e->d_name, (long long)st.st_size);
+            continue;
+        }
+        DIR *sub = opendir(p);
+        int n = 0;
+        char names[8][NAME_MAX + 1];
+        struct dirent *se;
+        while (sub != NULL && (se = readdir(sub)) != NULL) {
+            if (se->d_name[0] == '.') {
+                continue;
+            }
+            if (n < 8) {
+                strlcpy(names[n], se->d_name, sizeof(names[n]));
+            }
+            n++;
+        }
+        if (sub != NULL) {
+            closedir(sub);
+        }
+        drLog("[docs] dir  %s/ (%d entries)", e->d_name, n);
+        if (strncasecmp(e->d_name, "chapter", 7) == 0) {
+            for (int i = 0; i < n && i < 8; ++i) {
+                drLog("[docs]       %s", names[i]);
+            }
+        }
+    }
+    closedir(d);
+}
+
 static void prepareSandboxStorage(void) {
     @autoreleasepool {
         NSArray *docPaths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -629,6 +709,7 @@ static void prepareSandboxStorage(void) {
             drLog("[setup] bundle prefix %d = %s", i, gBundlePrefix[i]);
         }
         logDocsInventory();
+        logDocsTree();
 
         gPathsReady.store(true, std::memory_order_release);
         NSLog(@"[SandboxSetup] Ready. Documents=%s (see arch_log.txt)", gDocsDir);
@@ -684,163 +765,191 @@ static void clearAllKeys(void) {
 }
 
 // ---------------------------------------------------------------------------
-// iCade bridge.
-// The runner ships an `iCadeReaderView` (an arcade-stick accessory that looks like a
-// Bluetooth keyboard and sends fixed letters). The runner already turns those letters
-// into gamepad input, which Deltarune reads. So each Magic Keyboard key is translated
-// into the matching iCade "on"/"off" letter and fed to that view's -insertText:.
+// Keyboard -> virtual gamepad.
+// The runner already supports GCController gamepads (an Xbox controller works) and
+// Deltarune reads them. +[GCController controllerWithExtendedGamepad] (iOS 13+) creates a
+// software controller whose inputs can be set directly. While a hardware keyboard is
+// attached it is appended to +[GCController controllers] and announced with
+// GCControllerDidConnectNotification, so the runner treats it like any other pad.
+// Everything is looked up at run time: no link-time dependency on GameController.
 // ---------------------------------------------------------------------------
 
-// Standard iCade protocol. Input index: 0 up, 1 right, 2 down, 3 left, 4..11 = buttons A..H.
-static const char kICadeOn[] = "wdxayhujikol";
-static const char kICadeOff[] = "eczqtrfnmpgv";
+enum VPadInput { VP_UP, VP_DOWN, VP_LEFT, VP_RIGHT, VP_A, VP_B, VP_X, VP_Y, VP_MENU, VP_COUNT };
 
-struct ICadeKey {
+struct VPadKey {
     long usage;  // USB HID keyboard usage
-    int input;   // index into kICadeOn / kICadeOff
+    int input;   // VPadInput
 };
 // Edit this table to change the layout.
-static const ICadeKey kICadeKeys[] = {
-    {0x52, 0},  // Up arrow      -> up
-    {0x4F, 1},  // Right arrow   -> right
-    {0x51, 2},  // Down arrow    -> down
-    {0x50, 3},  // Left arrow    -> left
-    {0x1D, 4},  // Z             -> button A (confirm)
-    {0x28, 4},  // Return        -> button A (confirm)
-    {0x1B, 5},  // X             -> button B (cancel)
-    {0xE1, 5},  // Left Shift    -> button B (cancel)
-    {0xE5, 5},  // Right Shift   -> button B (cancel)
-    {0x06, 6},  // C             -> button C (menu)
-    {0xE0, 6},  // Left Ctrl     -> button C (menu)
-    {0xE4, 6},  // Right Ctrl    -> button C (menu)
-    {0x29, 7},  // Escape        -> button D
+static const VPadKey kVPadKeys[] = {
+    {0x52, VP_UP},    // Up arrow
+    {0x51, VP_DOWN},  // Down arrow
+    {0x50, VP_LEFT},  // Left arrow
+    {0x4F, VP_RIGHT}, // Right arrow
+    {0x1D, VP_A},     // Z      -> A (confirm)
+    {0x28, VP_A},     // Return -> A (confirm)
+    {0x1B, VP_B},     // X      -> B (cancel)
+    {0xE1, VP_B},     // Left Shift  -> B (cancel)
+    {0xE5, VP_B},     // Right Shift -> B (cancel)
+    {0x06, VP_X},     // C      -> X (menu)
+    {0xE0, VP_X},     // Left Ctrl   -> X (menu)
+    {0xE4, VP_X},     // Right Ctrl  -> X (menu)
+    {0x29, VP_MENU},  // Escape -> Menu / Start
 };
-static int gICadeHeld[12];  // how many mapped keys currently hold each input (main thread only)
-static id gICadeView = nil;
-static std::atomic<int> gICadeLog{0};
 
-static id findInViews(UIView *v, Class cls, int depth) {
-    if (v == nil || depth > 16) {
+static int gVPadHeld[VP_COUNT];  // number of mapped keys holding each input (main thread only)
+static id gVirtualController = nil;
+static bool gVirtualActive = false;
+static IMP gOrigControllers = NULL;
+static IMP gOrigVendorName = NULL;
+static IMP gOrigProductCategory = NULL;
+
+static id gpMember(id obj, const char *name) {
+    SEL sel = sel_registerName(name);
+    if (obj == nil || ![obj respondsToSelector:sel]) {
         return nil;
     }
-    if ([v isKindOfClass:cls]) {
-        return v;
-    }
-    for (UIView *sub in v.subviews) {
-        id r = findInViews(sub, cls, depth + 1);
-        if (r != nil) {
-            return r;
-        }
-    }
-    return nil;
+    return ((id(*)(id, SEL))objc_msgSend)(obj, sel);
 }
 
-static id findInIvars(id obj, Class cls) {
-    if (obj == nil) {
-        return nil;
+static void gpSetButton(id button, float value) {
+    if (button != nil) {
+        ((void (*)(id, SEL, float))objc_msgSend)(button, sel_registerName("setValue:"), value);
     }
-    for (Class c = [obj class]; c != Nil && c != [NSObject class]; c = class_getSuperclass(c)) {
-        unsigned int n = 0;
-        Ivar *ivars = class_copyIvarList(c, &n);
-        for (unsigned int i = 0; i < n; ++i) {
-            const char *enc = ivar_getTypeEncoding(ivars[i]);
-            if (enc != NULL && enc[0] == '@') {
-                id o = object_getIvar(obj, ivars[i]);
-                if (o != nil && [o isKindOfClass:cls]) {
-                    free(ivars);
-                    return o;
-                }
-            }
-        }
-        free(ivars);
-    }
-    return nil;
 }
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-static id findICadeView(void) {
-    if (gICadeView != nil) {
-        return gICadeView;
+static void gpSetPad(id pad, float x, float y) {
+    if (pad != nil) {
+        ((void (*)(id, SEL, float, float))objc_msgSend)(pad, sel_registerName("setValueForXAxis:yAxis:"), x, y);
     }
-    Class cls = objc_getClass("iCadeReaderView");
-    if (cls == Nil) {
-        return nil;
-    }
-    id found = nil;
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
-        found = findInViews(w, cls, 0);
-        if (found != nil) {
-            break;
-        }
-    }
-    if (found == nil) {
-        id delegate = [UIApplication sharedApplication].delegate;
-        id vc = nil;
-        SEL g = NSSelectorFromString(@"runnerViewController");
-        if (delegate != nil && [delegate respondsToSelector:g]) {
-            vc = [delegate performSelector:g];
-        }
-        SEL gv = NSSelectorFromString(@"glView");
-        id gl = (delegate != nil && [delegate respondsToSelector:gv]) ? [delegate performSelector:gv] : nil;
-        id candidates[3] = {delegate, vc, gl};
-        for (int i = 0; i < 3 && found == nil; ++i) {
-            found = findInIvars(candidates[i], cls);
-        }
-    }
-    if (found != nil) {
-        gICadeView = [found retain];
-        drLog("[icade] iCadeReaderView found: %p isFirstResponder=%d", (void *)found,
-              (int)[(UIResponder *)found isFirstResponder]);
-    } else if (gICadeLog.fetch_add(1) < 3) {
-        drLog("[icade] iCadeReaderView instance NOT found yet");
-    }
-    return found;
 }
-#pragma clang diagnostic pop
 
-static void icadeSend(char c) {
-    id v = findICadeView();
-    if (v == nil) {
+// Pushes the current key state into the virtual controller.
+static void vpadApply(void) {
+    id gp = gpMember(gVirtualController, "extendedGamepad");
+    if (gp == nil) {
         return;
     }
-    NSString *str = [NSString stringWithFormat:@"%c", c];
-    ((void (*)(id, SEL, id))objc_msgSend)(v, @selector(insertText:), str);
-    // The reader cycles first-responder status internally; if it ends up as first
-    // responder, physical letters would also be typed into it. Never allow that.
-    if ([(UIResponder *)v isFirstResponder]) {
-        [(UIResponder *)v resignFirstResponder];
-    }
-    if (gICadeLog.fetch_add(1) < 120) {
-        drLog("[icade] sent '%c'", c);
-    }
+    float x = (gVPadHeld[VP_RIGHT] > 0 ? 1.0f : 0.0f) - (gVPadHeld[VP_LEFT] > 0 ? 1.0f : 0.0f);
+    float y = (gVPadHeld[VP_UP] > 0 ? 1.0f : 0.0f) - (gVPadHeld[VP_DOWN] > 0 ? 1.0f : 0.0f);
+    gpSetPad(gpMember(gp, "dpad"), x, y);
+    gpSetPad(gpMember(gp, "leftThumbstick"), x, y);
+    gpSetButton(gpMember(gp, "buttonA"), gVPadHeld[VP_A] > 0 ? 1.0f : 0.0f);
+    gpSetButton(gpMember(gp, "buttonB"), gVPadHeld[VP_B] > 0 ? 1.0f : 0.0f);
+    gpSetButton(gpMember(gp, "buttonX"), gVPadHeld[VP_X] > 0 ? 1.0f : 0.0f);
+    gpSetButton(gpMember(gp, "buttonY"), gVPadHeld[VP_Y] > 0 ? 1.0f : 0.0f);
+    gpSetButton(gpMember(gp, "buttonMenu"), gVPadHeld[VP_MENU] > 0 ? 1.0f : 0.0f);
 }
 
-static void icadeKeyChanged(long usage, bool down) {
-    for (size_t i = 0; i < sizeof(kICadeKeys) / sizeof(kICadeKeys[0]); ++i) {
-        if (kICadeKeys[i].usage != usage) {
+static void gamepadKeyChanged(long usage, bool down) {
+    bool mapped = false;
+    for (size_t i = 0; i < sizeof(kVPadKeys) / sizeof(kVPadKeys[0]); ++i) {
+        if (kVPadKeys[i].usage != usage) {
             continue;
         }
-        int in = kICadeKeys[i].input;
+        mapped = true;
+        int in = kVPadKeys[i].input;
         if (down) {
-            if (gICadeHeld[in]++ == 0) {
-                icadeSend(kICadeOn[in]);
-            }
-        } else if (gICadeHeld[in] > 0) {
-            if (--gICadeHeld[in] == 0) {
-                icadeSend(kICadeOff[in]);
-            }
+            gVPadHeld[in]++;
+        } else if (gVPadHeld[in] > 0) {
+            gVPadHeld[in]--;
         }
+    }
+    if (mapped && gVirtualActive) {
+        vpadApply();
     }
 }
 
-static void icadeReleaseAll(void) {
-    for (int in = 0; in < 12; ++in) {
-        if (gICadeHeld[in] > 0) {
-            gICadeHeld[in] = 0;
-            icadeSend(kICadeOff[in]);
-        }
+static void gamepadReleaseAll(void) {
+    for (int i = 0; i < VP_COUNT; ++i) {
+        gVPadHeld[i] = 0;
     }
+    if (gVirtualActive) {
+        vpadApply();
+    }
+}
+
+static NSArray *swizzled_controllers(id self, SEL _cmd) {
+    NSArray *real = ((NSArray * (*)(id, SEL))gOrigControllers)(self, _cmd);
+    id v = gVirtualController;
+    if (v == nil || !gVirtualActive || [real containsObject:v]) {
+        return real;
+    }
+    return [real arrayByAddingObject:v];
+}
+
+static id swizzled_vendorName(id self, SEL _cmd) {
+    if (self == gVirtualController) {
+        return @"Keyboard";
+    }
+    return ((id(*)(id, SEL))gOrigVendorName)(self, _cmd);
+}
+
+static id swizzled_productCategory(id self, SEL _cmd) {
+    if (self == gVirtualController) {
+        return @"Keyboard";
+    }
+    return ((id(*)(id, SEL))gOrigProductCategory)(self, _cmd);
+}
+
+static void activateVirtualGamepad(void) {
+    if (gVirtualActive) {
+        return;
+    }
+    Class cls = NSClassFromString(@"GCController");
+    SEL make = sel_registerName("controllerWithExtendedGamepad");
+    if (cls == Nil || ![cls respondsToSelector:make]) {
+        drLog("[vpad] controllerWithExtendedGamepad unavailable");
+        return;
+    }
+    if (gVirtualController == nil) {
+        id c = ((id(*)(id, SEL))objc_msgSend)((id)cls, make);
+        if (c == nil) {
+            drLog("[vpad] could not create the virtual controller");
+            return;
+        }
+        gVirtualController = [c retain];
+
+        Method mc = class_getClassMethod(cls, sel_registerName("controllers"));
+        if (mc != NULL && gOrigControllers == NULL) {
+            gOrigControllers = method_getImplementation(mc);
+            method_setImplementation(mc, (IMP)swizzled_controllers);
+        }
+        // Some code reads vendorName with strlen/UTF8String; never let it be nil.
+        Class vcls = object_getClass(c);
+        Method mv = class_getInstanceMethod(vcls, sel_registerName("vendorName"));
+        if (mv != NULL && gOrigVendorName == NULL) {
+            gOrigVendorName = method_getImplementation(mv);
+            method_setImplementation(mv, (IMP)swizzled_vendorName);
+        }
+        Method mp = class_getInstanceMethod(vcls, sel_registerName("productCategory"));
+        if (mp != NULL && gOrigProductCategory == NULL) {
+            gOrigProductCategory = method_getImplementation(mp);
+            method_setImplementation(mp, (IMP)swizzled_productCategory);
+        }
+        BOOL snap = ((BOOL(*)(id, SEL))objc_msgSend)(c, sel_registerName("isSnapshot"));
+        drLog("[vpad] virtual controller created (isSnapshot=%d, hasExtendedGamepad=%d, +controllers hooked=%d)",
+              (int)snap, (int)(gpMember(c, "extendedGamepad") != nil), (int)(gOrigControllers != NULL));
+    }
+    gVirtualActive = true;
+    vpadApply();
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"GCControllerDidConnectNotification"
+                                                        object:gVirtualController];
+    drLog("[vpad] virtual gamepad connected");
+}
+
+static void deactivateVirtualGamepad(void) {
+    if (!gVirtualActive) {
+        return;
+    }
+    gVirtualActive = false;
+    for (int i = 0; i < VP_COUNT; ++i) {
+        gVPadHeld[i] = 0;
+    }
+    vpadApply();
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"GCControllerDidDisconnectNotification"
+                                                        object:gVirtualController];
+    drLog("[vpad] virtual gamepad disconnected");
 }
 
 static void runOnMain(void (^block)(void)) {
@@ -856,7 +965,7 @@ static void runOnMain(void (^block)(void)) {
 static void keyChanged(long usage, bool down) {
     if (recordKey(usage, down)) {
         runOnMain(^{
-            icadeKeyChanged(usage, down);
+            gamepadKeyChanged(usage, down);
         });
     }
 }
@@ -982,6 +1091,7 @@ static void installGCKeyboardHandler(void) {
     };
     ((void (*)(id, SEL, id))objc_msgSend)(input, sSet, [[handler copy] autorelease]);
     drLog("[setup] GCKeyboard handler installed");
+    activateVirtualGamepad();
 }
 
 // Writes what the runner's Objective-C classes look like, so key injection can be
@@ -1069,6 +1179,15 @@ static void installKeyboardSupport(void) {
                     (void)note;
                     installGCKeyboardHandler();
                 }];
+    [nc addObserverForName:@"GCKeyboardDidDisconnectNotification"
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    runOnMain(^{
+                        deactivateVirtualGamepad();
+                    });
+                }];
     [nc addObserverForName:UIApplicationWillResignActiveNotification
                     object:nil
                      queue:nil
@@ -1076,7 +1195,7 @@ static void installKeyboardSupport(void) {
                     (void)note;
                     clearAllKeys();  // never leave a key "stuck" when losing focus
                     runOnMain(^{
-                        icadeReleaseAll();
+                        gamepadReleaseAll();
                     });
                 }];
 }

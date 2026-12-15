@@ -52,7 +52,7 @@ jobs:
           ls -la "$LIB"
           {
             echo "=== keyboard / input related defined symbols ==="
-            nm -gU "$LIB" 2>/dev/null | grep -i -E "key|press|hid|gamepad|IO_" | sort -u | head -500
+            nm -gU "$LIB" 2>/dev/null | grep -i -E "key|press|hid|gamepad|IO_|change|restart|chapter|controller" | sort -u | head -500
             echo
             echo "=== libc file APIs the runner calls directly ==="
             nm -u "$LIB" 2>/dev/null | grep -E " _(open|fopen|stat|lstat|access|opendir|openat|fstatat|freopen)$" | sort | uniq -c
@@ -96,7 +96,6 @@ jobs:
             -sdk "iphoneos" \
             -destination "generic/platform=ios" \
             -derivedDataPath "build/derivedData" \
-            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
