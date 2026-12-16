@@ -2,16 +2,20 @@
 //  arch.mm
 //  Deltarune (iPadOS sideload build)
 //
-//  1. Sandbox storage
-//     Anything you put in the app's Files folder (game.ios, audiogroup*.dat,
-//     mus/*.ogg, lang/, vid/, ...) transparently overrides the (empty) app bundle.
-//     Lookups are made case-insensitively because the iOS file system is
-//     case-sensitive while the Mac/Windows data this game was built on is not.
-//  2. Hardware keyboard (Magic Keyboard)
-//     Key presses are captured at UIApplication level (works without a first
-//     responder) and forwarded to the runner's own view if it handles presses.
-//  3. Diagnostics
-//     Documents/arch_log.txt (visible in the Files app) is rewritten every launch.
+//  1. Documents layout
+//       Documents/game/    game.ios, mus/, chapterN_mac/, lang/, ...  (all game data)
+//       Documents/saves/   everything the game writes (filech*, *.ini, ...)
+//     The runner asks for "<app>/games/<name>" and "Documents/<name>"; those requests are
+//     mapped onto the two folders (case-insensitively: iOS storage is case-sensitive).
+//     An old flat Documents/ is migrated into game/ and saves/ on first launch.
+//  2. Magic Keyboard
+//     Keys are captured with GCKeyboard / UIKit and injected into the runner through its own
+//     keyboard_key_press / keyboard_key_release functions, so every key works in GML.
+//     (Create an empty file Documents/arch_gamepad_mode to use a virtual gamepad instead.)
+//  3. Chapter picker (F9, or hold three fingers on the screen)
+//     game_change() does nothing in the iOS runner, so the chapter is chosen here, saved,
+//     and applied on the next start.
+//  4. Diagnostics: Documents/arch_log.txt is rewritten on every launch.
 //
 //  This file is compiled WITHOUT ARC (see project settings): keep it MRC-safe.
 //
@@ -32,6 +36,8 @@
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <mutex>
+#include <string>
+#include <vector>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
@@ -100,7 +106,15 @@ static decltype(&::access) volatile orig_access = ::access;
 // ============================================================================
 // ---- BEGIN PURE PATH LOGIC ----
 
+// Documents/ layout managed by this file:
+//   game/    all game data: game.ios, mus/, chapterN_mac/, lang/, ...
+//   saves/   everything the game writes: filech*, *.ini, ...
+// The runner itself still asks for "<app>/games/<name>" or "Documents/<name>";
+// redirectPath() maps those onto the two folders.
 static char gDocsDir[PATH_MAX];
+static char gGameDir[PATH_MAX];
+static char gSavesDir[PATH_MAX];
+static char gChapterDir[PATH_MAX];  // game/chapterN_mac for the selected chapter, else ""
 static char gBundlePrefix[4][PATH_MAX];
 static int gBundlePrefixCount = 0;
 static std::atomic<bool> gPathsReady{false};
@@ -222,57 +236,166 @@ static bool resolveUnder(const char *base, const char *rel, char *out, size_t ou
     return true;
 }
 
-// If `in` points into the app bundle (or is a relative path) and the same relative
-// path exists inside Documents/, writes the Documents path to `out` and returns true.
-static bool redirectPath(const char *in, char *out, size_t outSize) {
+// Lexically normalises a path: collapses "//", removes ".", resolves "..".
+// Fails if ".." would climb above the start.
+static bool normalizePath(const char *in, char *out, size_t outSize) {
+    size_t len = strlen(in);
+    if (len == 0 || len >= PATH_MAX) {
+        return false;
+    }
+    char buf[PATH_MAX];
+    memcpy(buf, in, len + 1);
+    bool isAbs = (buf[0] == '/');
+    const char *comps[64];
+    int n = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, "/", &save); tok != NULL; tok = strtok_r(NULL, "/", &save)) {
+        if (strcmp(tok, ".") == 0) {
+            continue;
+        }
+        if (strcmp(tok, "..") == 0) {
+            if (n == 0) {
+                return false;
+            }
+            n--;
+            continue;
+        }
+        if (n >= 64) {
+            return false;
+        }
+        comps[n++] = tok;
+    }
+    size_t pos = 0;
+    if (isAbs) {
+        if (outSize < 2) {
+            return false;
+        }
+        out[pos++] = '/';
+    }
+    for (int i = 0; i < n; ++i) {
+        size_t cl = strlen(comps[i]);
+        if (pos + cl + 2 > outSize) {
+            return false;
+        }
+        if (i > 0) {
+            out[pos++] = '/';
+        }
+        memcpy(out + pos, comps[i], cl);
+        pos += cl;
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+// First path component of `rel` is "game" or "saves", or the name starts with "arch_"
+// (this file's own files): such paths are already explicit and are never rewritten.
+static bool isReservedTopLevel(const char *rel) {
+    size_t n = strcspn(rel, "/");
+    if (n == 4 && strncasecmp(rel, "game", 4) == 0) {
+        return true;
+    }
+    if (n == 5 && strncasecmp(rel, "saves", 5) == 0) {
+        return true;
+    }
+    return strncasecmp(rel, "arch_", 5) == 0;
+}
+
+// mkdir -p for the directory part of `path`, which must be inside gSavesDir.
+static bool ensureParentDirs(const char *path) {
+    char tmp[PATH_MAX];
+    size_t len = strlen(path);
+    size_t base = strlen(gSavesDir);
+    if (len >= sizeof(tmp) || len <= base) {
+        return false;
+    }
+    memcpy(tmp, path, len + 1);
+    for (size_t i = base + 1; i < len; ++i) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                return false;
+            }
+            tmp[i] = '/';
+        }
+    }
+    return true;
+}
+
+enum { INTENT_READ = 0, INTENT_WRITE = 1 };
+
+// Maps a path the runner (or a system library) asked for onto the game/ and saves/ folders.
+//   write: always saves/<name>
+//   read : saves/<name>, then the selected chapter folder, then game/<name>
+// Returns false (use the original path) for anything else.
+static bool redirectPath(const char *in, int intent, char *out, size_t outSize) {
     if (!gPathsReady.load(std::memory_order_acquire) || in == NULL || in[0] == '\0') {
         return false;
     }
-    const char *rel = NULL;
-    if (in[0] == '/') {
-        for (int i = 0; i < gBundlePrefixCount && rel == NULL; ++i) {
-            size_t n = strlen(gBundlePrefix[i]);
-            if (strncmp(in, gBundlePrefix[i], n) == 0 && in[n] == '/') {
-                rel = in + n + 1;
-            }
-        }
-        if (rel == NULL) {
-            return false;  // absolute path outside the bundle: leave untouched
-        }
-    } else {
-        rel = in;
-    }
-    for (;;) {
-        if (rel[0] == '.' && rel[1] == '/') {
-            rel += 2;
-        } else if (rel[0] == '/') {
-            rel += 1;
-        } else {
-            break;
-        }
-    }
-    if (rel[0] == '\0' || strlen(rel) > PATH_MAX - 64) {
+    char norm[PATH_MAX];
+    if (!normalizePath(in, norm, sizeof(norm))) {
         return false;
     }
-    if (resolveUnder(gDocsDir, rel, out, outSize)) {
+    const char *rel = NULL;
+    if (norm[0] == '/') {
+        for (int i = 0; i < gBundlePrefixCount && rel == NULL; ++i) {
+            size_t n = strlen(gBundlePrefix[i]);
+            if (strncmp(norm, gBundlePrefix[i], n) == 0 && norm[n] == '/') {
+                rel = norm + n + 1;
+            }
+        }
+        if (rel == NULL) {  // the runner's save area is Documents/
+            size_t dn = strlen(gDocsDir);
+            if (strncmp(norm, gDocsDir, dn) == 0 && norm[dn] == '/') {
+                rel = norm + dn + 1;
+            } else {
+                return false;
+            }
+        }
+    } else {
+        rel = norm;
+    }
+    if (strncasecmp(rel, "games/", 6) == 0) {  // the runner's working directory
+        rel += 6;
+    }
+    if (rel[0] == '\0' || rel[0] == '.' || isReservedTopLevel(rel) || strlen(rel) > PATH_MAX - 64) {
+        return false;
+    }
+
+    if (intent == INTENT_WRITE) {
+        char cand[PATH_MAX];
+        int n = snprintf(cand, sizeof(cand), "%s/%s", gSavesDir, rel);
+        if (n <= 0 || (size_t)n >= sizeof(cand) || (size_t)n >= outSize || !ensureParentDirs(cand)) {
+            return false;
+        }
+        memcpy(out, cand, (size_t)n + 1);
+        return true;
+    }
+
+    if (resolveUnder(gSavesDir, rel, out, outSize)) {
+        return true;
+    }
+    if (gChapterDir[0] != '\0' && resolveUnder(gChapterDir, rel, out, outSize)) {
+        return true;
+    }
+    if (resolveUnder(gGameDir, rel, out, outSize)) {
         return true;
     }
     // Tolerate the two most common Files-app copy mistakes for music.
     if (strncasecmp(rel, "mus/", 4) == 0 && rel[4] != '\0') {
         char alt[PATH_MAX];
-        snprintf(alt, sizeof(alt), "mus/%s", rel);  // Documents/mus/mus/<file>
-        if (resolveUnder(gDocsDir, alt, out, outSize)) {
+        snprintf(alt, sizeof(alt), "mus/%s", rel);  // game/mus/mus/<file>
+        if (resolveUnder(gGameDir, alt, out, outSize)) {
             return true;
         }
-        if (resolveUnder(gDocsDir, rel + 4, out, outSize)) {  // Documents/<file>
+        if (resolveUnder(gGameDir, rel + 4, out, outSize)) {  // game/<file>
             return true;
         }
     }
     return false;
 }
 
-// True for relative paths and for paths inside the app bundle.
-static bool isBundleOrRelative(const char *in) {
+// True for relative paths, bundle paths and Documents paths (used to decide what to log).
+static bool isGamePath(const char *in) {
     if (in == NULL || in[0] == '\0') {
         return false;
     }
@@ -285,7 +408,85 @@ static bool isBundleOrRelative(const char *in) {
             return true;
         }
     }
-    return false;
+    size_t dn = strlen(gDocsDir);
+    return dn > 0 && strncmp(in, gDocsDir, dn) == 0 && in[dn] == '/' && strstr(in + dn, "/arch_") == NULL;
+}
+
+// Is there a playable chapterN_mac/game.ios inside game/ ?
+static bool chapterAvailable(int n) {
+    char rel[64];
+    char out[PATH_MAX];
+    snprintf(rel, sizeof(rel), "chapter%d_mac/game.ios", n);
+    return resolveUnder(gGameDir, rel, out, sizeof(out));
+}
+
+// n <= 0 selects the launcher (game/game.ios itself).
+static void selectChapterDir(int n) {
+    gChapterDir[0] = '\0';
+    if (n <= 0) {
+        return;
+    }
+    char rel[64];
+    char out[PATH_MAX];
+    snprintf(rel, sizeof(rel), "chapter%d_mac", n);
+    if (resolveUnder(gGameDir, rel, out, sizeof(out))) {
+        memcpy(gChapterDir, out, strlen(out) + 1);
+    }
+}
+
+static bool isSaveName(const char *n) {
+    return strncasecmp(n, "filech", 6) == 0 || strcasecmp(n, "true_config.ini") == 0 ||
+           strcasecmp(n, "dr.ini") == 0 || strcasecmp(n, "config.ini") == 0 || strcasecmp(n, "keyconfig.ini") == 0;
+}
+
+// One-time move of an old flat Documents/ (game.ios, mus/, chapterN_mac/ ... next to the
+// save files) into game/ and saves/. Only uses rename(): nothing is copied or deleted.
+// Does nothing once Documents/game exists.
+static void migrateLegacyLayout(void) {
+    char p[PATH_MAX];
+    struct stat st;
+    snprintf(p, sizeof(p), "%s/game", gDocsDir);
+    if (orig_stat(p, &st) == 0) {
+        return;
+    }
+    static const char *const kMarkers[] = {"game.ios", "mus", "chapter1_mac"};
+    bool legacy = false;
+    for (size_t i = 0; i < sizeof(kMarkers) / sizeof(kMarkers[0]) && !legacy; ++i) {
+        snprintf(p, sizeof(p), "%s/%s", gDocsDir, kMarkers[i]);
+        legacy = (orig_stat(p, &st) == 0);
+    }
+    if (!legacy) {
+        return;
+    }
+    mkdir(gGameDir, 0755);
+    mkdir(gSavesDir, 0755);
+    std::vector<std::string> names;
+    DIR *d = opendir(gDocsDir);
+    if (d == NULL) {
+        return;
+    }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        const char *n = e->d_name;
+        if (n[0] == '.' || strcasecmp(n, "game") == 0 || strcasecmp(n, "saves") == 0 || strncasecmp(n, "arch_", 5) == 0) {
+            continue;
+        }
+        names.push_back(n);
+    }
+    closedir(d);
+    for (size_t i = 0; i < names.size(); ++i) {
+        char from[PATH_MAX];
+        char to[PATH_MAX];
+        const char *destDir = isSaveName(names[i].c_str()) ? gSavesDir : gGameDir;
+        int n1 = snprintf(from, sizeof(from), "%s/%s", gDocsDir, names[i].c_str());
+        int n2 = snprintf(to, sizeof(to), "%s/%s", destDir, names[i].c_str());
+        if (n1 <= 0 || n2 <= 0 || (size_t)n1 >= sizeof(from) || (size_t)n2 >= sizeof(to)) {
+            drLog("[migrate] skipped %s (path too long)", names[i].c_str());
+            continue;
+        }
+        int r = rename(from, to);
+        drLog("[migrate] %s -> %s/ (%s)", names[i].c_str(), destDir == gSavesDir ? "saves" : "game", r == 0 ? "ok" : "FAILED");
+    }
 }
 
 // ---- END PURE PATH LOGIC ----
@@ -315,7 +516,7 @@ static void traceFileOp(const char *op, const char *in, const char *redirected, 
             if (gMissLog.fetch_add(1) < 200) {
                 drLog("[MISS] %s %s (errno=%d)", op, in, err);
             }
-        } else if (isBundleOrRelative(in) && strcmp(in, ".") != 0 && gMissAnyLog.fetch_add(1) < 300) {
+        } else if (isGamePath(in) && gMissAnyLog.fetch_add(1) < 300) {
             drLog("[MISS-any] %s %s (errno=%d)", op, in, err);
         }
     } else if (audioRelated(in)) {
@@ -336,7 +537,8 @@ static int hooked_open(const char *path, int oflag, ...) {
         va_end(ap);
     }
     char buf[PATH_MAX];
-    bool did = redirectPath(path, buf, sizeof(buf));
+    int intent = (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) ? INTENT_WRITE : INTENT_READ;
+    bool did = redirectPath(path, intent, buf, sizeof(buf));
     const char *target = did ? buf : path;
     int fd = (oflag & O_CREAT) ? orig_open(target, oflag, mode) : orig_open(target, oflag);
     int e = errno;
@@ -347,7 +549,10 @@ static int hooked_open(const char *path, int oflag, ...) {
 
 static FILE *hooked_fopen(const char *__restrict path, const char *__restrict mode) {
     char buf[PATH_MAX];
-    bool did = redirectPath(path, buf, sizeof(buf));
+    int intent = (mode != NULL && (strchr(mode, 'w') != NULL || strchr(mode, 'a') != NULL || strchr(mode, '+') != NULL))
+                     ? INTENT_WRITE
+                     : INTENT_READ;
+    bool did = redirectPath(path, intent, buf, sizeof(buf));
     FILE *f = orig_fopen(did ? buf : path, mode);
     int e = errno;
     traceFileOp("fopen", path, did ? buf : NULL, f == NULL, e);
@@ -357,7 +562,7 @@ static FILE *hooked_fopen(const char *__restrict path, const char *__restrict mo
 
 static int hooked_stat(const char *__restrict path, struct stat *__restrict st) {
     char buf[PATH_MAX];
-    bool did = redirectPath(path, buf, sizeof(buf));
+    bool did = redirectPath(path, INTENT_READ, buf, sizeof(buf));
     int r = orig_stat(did ? buf : path, st);
     int e = errno;
     traceFileOp("stat", path, did ? buf : NULL, r != 0, e);
@@ -367,7 +572,7 @@ static int hooked_stat(const char *__restrict path, struct stat *__restrict st) 
 
 static int hooked_lstat(const char *__restrict path, struct stat *__restrict st) {
     char buf[PATH_MAX];
-    bool did = redirectPath(path, buf, sizeof(buf));
+    bool did = redirectPath(path, INTENT_READ, buf, sizeof(buf));
     int r = orig_lstat(did ? buf : path, st);
     int e = errno;
     traceFileOp("lstat", path, did ? buf : NULL, r != 0, e);
@@ -377,7 +582,7 @@ static int hooked_lstat(const char *__restrict path, struct stat *__restrict st)
 
 static int hooked_access(const char *path, int amode) {
     char buf[PATH_MAX];
-    bool did = redirectPath(path, buf, sizeof(buf));
+    bool did = redirectPath(path, INTENT_READ, buf, sizeof(buf));
     int r = orig_access(did ? buf : path, amode);
     int e = errno;
     traceFileOp("access", path, did ? buf : NULL, r != 0, e);
@@ -554,113 +759,86 @@ static void installMainImageRebinds(void) {
 // Sandbox setup
 // ============================================================================
 
-static void logDirSummary(const char *label, const char *dir) {
+// Set when an (empty) file named Documents/arch_gamepad_mode exists: keyboard keys then
+// drive a virtual gamepad instead of injecting real keyboard events.
+static bool gGamepadMode = false;
+
+static void logListing(const char *label, const char *dir, int maxEntries) {
     DIR *d = opendir(dir);
     if (d == NULL) {
-        drLog("[setup] %s: cannot open %s (errno=%d)", label, dir, errno);
+        drLog("[layout] %s: cannot open %s (errno=%d)", label, dir, errno);
         return;
     }
-    int total = 0, oggs = 0;
-    char first[5][NAME_MAX + 1];
+    int total = 0, shown = 0;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
         if (e->d_name[0] == '.') {
             continue;
         }
-        if (total < 5) {
-            strlcpy(first[total], e->d_name, sizeof(first[total]));
-        }
         total++;
-        size_t l = strlen(e->d_name);
-        if (l > 4 && strcasecmp(e->d_name + l - 4, ".ogg") == 0) {
-            oggs++;
+        if (shown < maxEntries) {
+            char p[PATH_MAX];
+            struct stat st;
+            snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+            if (orig_stat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
+                drLog("[layout]   %s/  (dir)", e->d_name);
+            } else {
+                drLog("[layout]   %s  (%lld bytes)", e->d_name, (long long)st.st_size);
+            }
+            shown++;
         }
     }
     closedir(d);
-    drLog("[setup] %s: %d entries, %d .ogg", label, total, oggs);
-    for (int i = 0; i < total && i < 5; ++i) {
-        drLog("[setup]   %s", first[i]);
-    }
+    drLog("[layout] %s: %d entries%s", label, total, total > shown ? " (list truncated)" : "");
 }
 
-static void logDocsInventory(void) {
+static void logLayoutInventory(void) {
     char p[PATH_MAX];
     struct stat st;
-    snprintf(p, sizeof(p), "%s/game.ios", gDocsDir);
+    const char *base = gChapterDir[0] != '\0' ? gChapterDir : gGameDir;
+    snprintf(p, sizeof(p), "%s/game.ios", base);
     if (orig_stat(p, &st) == 0) {
-        drLog("[setup] game.ios present, %lld bytes", (long long)st.st_size);
+        drLog("[setup] active game data: %s (%lld bytes)", p, (long long)st.st_size);
     } else {
-        drLog("[setup] WARNING: game.ios NOT found in Documents/");
+        drLog("[setup] WARNING: no game.ios in %s", base);
     }
-    DIR *d = opendir(gDocsDir);
-    if (d != NULL) {
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            size_t l = strlen(e->d_name);
-            if (strncasecmp(e->d_name, "audiogroup", 10) == 0 || (l > 4 && strcasecmp(e->d_name + l - 4, ".dat") == 0)) {
-                drLog("[setup] found %s", e->d_name);
-            }
+    snprintf(p, sizeof(p), "%s/mus", gGameDir);
+    logListing("game/mus", p, 0);
+    for (int n = 1; n <= 9; ++n) {
+        if (chapterAvailable(n)) {
+            drLog("[setup] chapter %d available", n);
         }
-        closedir(d);
     }
-    snprintf(p, sizeof(p), "%s/mus", gDocsDir);
-    logDirSummary("Documents/mus", p);
-    snprintf(p, sizeof(p), "%s/mus/mus", gDocsDir);
-    if (orig_stat(p, &st) == 0) {
-        drLog("[setup] NOTE: Documents/mus/mus exists (folder copied inside folder); handled automatically");
-    }
-    snprintf(p, sizeof(p), "%s/lang", gDocsDir);
-    if (orig_stat(p, &st) != 0) {
-        drLog("[setup] note: no Documents/lang folder");
-    }
+    logListing("Documents", gDocsDir, 20);
+    logListing("Documents/game", gGameDir, 40);
+    logListing("Documents/saves", gSavesDir, 40);
 }
 
-static void logDocsTree(void) {
-    DIR *d = opendir(gDocsDir);
-    if (d == NULL) {
-        return;
+// Selected chapter (0 = launcher), stored in saves/.arch_chapter. -1 if never chosen.
+static int readChapterChoice(void) {
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "%s/.arch_chapter", gSavesDir);
+    int fd = orig_open(p, O_RDONLY);
+    if (fd < 0) {
+        return -1;
     }
-    int shown = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL && shown < 80) {
-        if (e->d_name[0] == '.') {
-            continue;
-        }
-        shown++;
-        char p[PATH_MAX];
-        snprintf(p, sizeof(p), "%s/%s", gDocsDir, e->d_name);
-        struct stat st;
-        if (orig_stat(p, &st) != 0) {
-            continue;
-        }
-        if (!S_ISDIR(st.st_mode)) {
-            drLog("[docs] file %s (%lld bytes)", e->d_name, (long long)st.st_size);
-            continue;
-        }
-        DIR *sub = opendir(p);
-        int n = 0;
-        char names[8][NAME_MAX + 1];
-        struct dirent *se;
-        while (sub != NULL && (se = readdir(sub)) != NULL) {
-            if (se->d_name[0] == '.') {
-                continue;
-            }
-            if (n < 8) {
-                strlcpy(names[n], se->d_name, sizeof(names[n]));
-            }
-            n++;
-        }
-        if (sub != NULL) {
-            closedir(sub);
-        }
-        drLog("[docs] dir  %s/ (%d entries)", e->d_name, n);
-        if (strncasecmp(e->d_name, "chapter", 7) == 0) {
-            for (int i = 0; i < n && i < 8; ++i) {
-                drLog("[docs]       %s", names[i]);
-            }
-        }
+    char c = 0;
+    ssize_t r = read(fd, &c, 1);
+    close(fd);
+    return (r == 1 && c >= '0' && c <= '9') ? c - '0' : -1;
+}
+
+static bool writeChapterChoice(int n) {
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "%s/.arch_chapter", gSavesDir);
+    int fd = orig_open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return false;
     }
-    closedir(d);
+    char c = (char)('0' + (n < 0 || n > 9 ? 0 : n));
+    ssize_t w = write(fd, &c, 1);
+    close(fd);
+    return w == 1;
 }
 
 static void prepareSandboxStorage(void) {
@@ -675,6 +853,8 @@ static void prepareSandboxStorage(void) {
             return;
         }
         strlcpy(gDocsDir, [docs fileSystemRepresentation], sizeof(gDocsDir));
+        snprintf(gGameDir, sizeof(gGameDir), "%s/game", gDocsDir);
+        snprintf(gSavesDir, sizeof(gSavesDir), "%s/saves", gDocsDir);
 
         NSFileManager *fm = [NSFileManager defaultManager];
         NSError *err = nil;
@@ -683,20 +863,26 @@ static void prepareSandboxStorage(void) {
                 NSLog(@"[SandboxSetup] Failed to create Documents directory: %@", err);
             }
         }
-        NSString *musDir = [docs stringByAppendingPathComponent:@"mus"];
-        if (![fm fileExistsAtPath:musDir]) {
-            if (![fm createDirectoryAtPath:musDir withIntermediateDirectories:YES attributes:nil error:&err]) {
-                NSLog(@"[SandboxSetup] Failed to create Documents/mus directory: %@", err);
-            }
-        }
 
         // Log file (opened with the real open(); rewritten every launch).
         char logPath[PATH_MAX];
         snprintf(logPath, sizeof(logPath), "%s/arch_log.txt", gDocsDir);
         gLogFd = orig_open(logPath, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
 
-        if (chdir(gDocsDir) != 0) {
-            NSLog(@"[SandboxSetup] WARNING: chdir to Documents failed (errno=%d)", errno);
+        migrateLegacyLayout();
+        mkdir(gGameDir, 0755);
+        mkdir(gSavesDir, 0755);
+
+        int chapter = readChapterChoice();
+        selectChapterDir(chapter);
+
+        char flag[PATH_MAX];
+        struct stat st;
+        snprintf(flag, sizeof(flag), "%s/arch_gamepad_mode", gDocsDir);
+        gGamepadMode = (orig_stat(flag, &st) == 0);
+
+        if (chdir(gGameDir) != 0) {
+            NSLog(@"[SandboxSetup] WARNING: chdir to Documents/game failed (errno=%d)", errno);
         }
 
         NSBundle *mb = [NSBundle mainBundle];
@@ -708,8 +894,9 @@ static void prepareSandboxStorage(void) {
         for (int i = 0; i < gBundlePrefixCount; ++i) {
             drLog("[setup] bundle prefix %d = %s", i, gBundlePrefix[i]);
         }
-        logDocsInventory();
-        logDocsTree();
+        drLog("[setup] selected chapter = %d (%s)", chapter, gChapterDir[0] != '\0' ? gChapterDir : "launcher / game root");
+        drLog("[setup] keyboard mode = %s", gGamepadMode ? "virtual gamepad" : "key injection");
+        logLayoutInventory();
 
         gPathsReady.store(true, std::memory_order_release);
         NSLog(@"[SandboxSetup] Ready. Documents=%s (see arch_log.txt)", gDocsDir);
@@ -960,12 +1147,335 @@ static void runOnMain(void (^block)(void)) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Real keyboard injection.
+// The runner exports the functions behind GML's keyboard_key_press() and
+// keyboard_key_release(). Calling them sets the runner's own keyboard state, so
+// keyboard_check / keyboard_check_pressed / keyboard_lastkey work for every key.
+// Signatures come from the runner's symbol table:
+//   F_KeyboardKeyPress(RValue&, CInstance*, CInstance*, int, RValue*)
+// ---------------------------------------------------------------------------
+
+struct CInstance;
+struct RValue {  // GameMaker runtime value: 16 bytes, kind 0 = real number
+    union {
+        int v32;
+        long long v64;
+        double val;
+        void *ptr;
+    };
+    unsigned int flags;
+    unsigned int kind;
+};
+static_assert(sizeof(RValue) == 16, "RValue must be 16 bytes");
+
+void F_KeyboardKeyPress(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
+void F_KeyboardKeyRelease(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
+
+// ---- BEGIN HID MAP ----
+// USB HID keyboard usage -> GameMaker virtual-key code (the Windows VK values GameMaker
+// uses: letters/digits are their ASCII codes). 0 = not mapped.
+static int hidToVk(long u) {
+    if (u >= 0x04 && u <= 0x1D) {
+        return 'A' + (int)(u - 0x04);
+    }
+    if (u >= 0x1E && u <= 0x26) {
+        return '1' + (int)(u - 0x1E);
+    }
+    if (u >= 0x3A && u <= 0x45) {
+        return 112 + (int)(u - 0x3A);  // F1..F12
+    }
+    if (u >= 0x59 && u <= 0x61) {
+        return 97 + (int)(u - 0x59);  // keypad 1..9
+    }
+    switch (u) {
+        case 0x27: return '0';
+        case 0x28: return 13;   // Return
+        case 0x29: return 27;   // Escape
+        case 0x2A: return 8;    // Backspace
+        case 0x2B: return 9;    // Tab
+        case 0x2C: return 32;   // Space
+        case 0x2D: return 189;  // -
+        case 0x2E: return 187;  // =
+        case 0x2F: return 219;  // [
+        case 0x30: return 221;  // ]
+        case 0x31: return 220;  // backslash
+        case 0x33: return 186;  // ;
+        case 0x34: return 222;  // '
+        case 0x35: return 192;  // `
+        case 0x36: return 188;  // ,
+        case 0x37: return 190;  // .
+        case 0x38: return 191;  // /
+        case 0x39: return 20;   // Caps Lock
+        case 0x46: return 44;   // Print Screen
+        case 0x47: return 145;  // Scroll Lock
+        case 0x48: return 19;   // Pause
+        case 0x49: return 45;   // Insert
+        case 0x4A: return 36;   // Home
+        case 0x4B: return 33;   // Page Up
+        case 0x4C: return 46;   // Delete
+        case 0x4D: return 35;   // End
+        case 0x4E: return 34;   // Page Down
+        case 0x4F: return 39;   // Right
+        case 0x50: return 37;   // Left
+        case 0x51: return 40;   // Down
+        case 0x52: return 38;   // Up
+        case 0x53: return 144;  // Num Lock
+        case 0x54: return 111;  // keypad /
+        case 0x55: return 106;  // keypad *
+        case 0x56: return 109;  // keypad -
+        case 0x57: return 107;  // keypad +
+        case 0x58: return 13;   // keypad Enter
+        case 0x62: return 96;   // keypad 0
+        case 0x63: return 110;  // keypad .
+        case 0xE0: return 162;  // Left Ctrl
+        case 0xE1: return 160;  // Left Shift
+        case 0xE2: return 164;  // Left Alt
+        case 0xE4: return 163;  // Right Ctrl
+        case 0xE5: return 161;  // Right Shift
+        case 0xE6: return 165;  // Right Alt
+        default: return 0;
+    }
+}
+// ---- END HID MAP ----
+
+static int gVkHeld[256];  // how many physical keys hold each virtual key (main thread only)
+static std::atomic<int> gInjectLog{0};
+
+static void injectVk(int vk, bool down) {
+    if (vk <= 0 || vk >= 256) {
+        return;
+    }
+    if (down) {
+        if (gVkHeld[vk]++ > 0) {
+            return;
+        }
+    } else {
+        if (gVkHeld[vk] == 0) {
+            return;
+        }
+        if (--gVkHeld[vk] > 0) {
+            return;
+        }
+    }
+    if (gInjectLog.fetch_add(1) < 60) {
+        drLog("[inject] vk=%d %s", vk, down ? "down" : "up");
+    }
+    RValue arg;
+    RValue result;
+    memset(&arg, 0, sizeof(arg));
+    memset(&result, 0, sizeof(result));
+    arg.val = (double)vk;
+    arg.kind = 0;  // VALUE_REAL
+    if (down) {
+        F_KeyboardKeyPress(result, NULL, NULL, 1, &arg);
+    } else {
+        F_KeyboardKeyRelease(result, NULL, NULL, 1, &arg);
+    }
+}
+
+static void injectKey(long usage, bool down) {
+    int vk = hidToVk(usage);
+    if (vk == 0) {
+        return;
+    }
+    injectVk(vk, down);
+    // GameMaker also reports the generic modifier keys.
+    if (vk == 160 || vk == 161) {
+        injectVk(16, down);
+    } else if (vk == 162 || vk == 163) {
+        injectVk(17, down);
+    } else if (vk == 164 || vk == 165) {
+        injectVk(18, down);
+    }
+}
+
+static void injectReleaseAll(void) {
+    for (int vk = 1; vk < 256; ++vk) {
+        if (gVkHeld[vk] > 0) {
+            gVkHeld[vk] = 1;
+            injectVk(vk, false);
+        }
+    }
+}
+
+static void releaseAllInput(void) {
+    injectReleaseAll();
+    gamepadReleaseAll();
+}
+
+// Key presses are only injected once the runner has been running for a moment.
+static NSTimeInterval gFirstActive = 0;
+
+static bool runnerReady(void) {
+    if (gFirstActive == 0 || [[NSProcessInfo processInfo] systemUptime] - gFirstActive < 2.0) {
+        return false;
+    }
+    id delegate = [UIApplication sharedApplication].delegate;
+    SEL g = NSSelectorFromString(@"runnerViewController");
+    return delegate != nil && [delegate respondsToSelector:g] && [delegate performSelector:g] != nil;
+}
+
+// ---------------------------------------------------------------------------
+// Chapter picker.
+// game_change() (used by the launcher's chapter menu) does nothing in the iOS runner,
+// and a running runner cannot load another game.ios. So the chapter is chosen here, saved,
+// and applied on the next start (the app closes after choosing). Open with F9 or by
+// holding three fingers on the screen for about a second.
+// ---------------------------------------------------------------------------
+
+static bool gPickerVisible = false;
+
+@interface DRChapterUI : NSObject
++ (DRChapterUI *)shared;
+- (void)present;
+- (void)attachGestureToKeyWindow;
+@end
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@implementation DRChapterUI {
+    UIWindow *_gestureWindow;
+}
+
++ (DRChapterUI *)shared {
+    static DRChapterUI *instance = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        instance = [[DRChapterUI alloc] init];
+    });
+    return instance;
+}
+
+- (UIWindow *)activeWindow {
+    UIWindow *w = [UIApplication sharedApplication].keyWindow;
+    if (w == nil) {
+        w = [[UIApplication sharedApplication].windows firstObject];
+    }
+    return w;
+}
+
+- (UIViewController *)topViewController {
+    UIViewController *vc = [self activeWindow].rootViewController;
+    while (vc.presentedViewController != nil) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
+
+- (void)attachGestureToKeyWindow {
+    UIWindow *w = [self activeWindow];
+    if (w == nil || w == _gestureWindow) {
+        return;
+    }
+    _gestureWindow = w;
+    UILongPressGestureRecognizer *g =
+        [[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(longPress:)] autorelease];
+    g.numberOfTouchesRequired = 3;
+    g.minimumPressDuration = 1.0;
+    g.cancelsTouchesInView = NO;
+    g.delaysTouchesBegan = NO;
+    [w addGestureRecognizer:g];
+}
+
+- (void)longPress:(UILongPressGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) {
+        [self present];
+    }
+}
+
+- (void)present {
+    if (gPickerVisible) {
+        return;
+    }
+    UIViewController *top = [self topViewController];
+    if (top == nil) {
+        drLog("[chapter] no view controller available to show the picker");
+        return;
+    }
+    releaseAllInput();
+    gPickerVisible = true;
+
+    int current = readChapterChoice();
+    NSString *currentName = current <= 0 ? @"Launcher" : [NSString stringWithFormat:@"Chapter %d", current];
+    UIAlertController *ac = [UIAlertController
+        alertControllerWithTitle:@"Switch chapter"
+                         message:[NSString stringWithFormat:@"Current: %@.\nThe app closes after you choose. Open it again to play.",
+                                                            currentName]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Launcher"
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+                                             (void)a;
+                                             [self choose:0];
+                                         }]];
+    for (int n = 1; n <= 9; ++n) {
+        if (!chapterAvailable(n)) {
+            continue;
+        }
+        [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Chapter %d", n]
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *a) {
+                                                 (void)a;
+                                                 [self choose:n];
+                                             }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                           style:UIAlertActionStyleCancel
+                                         handler:^(UIAlertAction *a) {
+                                             (void)a;
+                                             if (readChapterChoice() < 0) {
+                                                 writeChapterChoice(0);  // do not ask again on every launch
+                                             }
+                                             gPickerVisible = false;
+                                         }]];
+    [top presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)choose:(int)n {
+    bool ok = writeChapterChoice(n);
+    drLog("[chapter] selected %d (saved=%d)", n, (int)ok);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIViewController *top = [self topViewController];
+        if (top == nil) {
+            exit(0);
+        }
+        NSString *name = n <= 0 ? @"the launcher" : [NSString stringWithFormat:@"chapter %d", n];
+        UIAlertController *done = [UIAlertController
+            alertControllerWithTitle:@"Chapter selected"
+                             message:[NSString stringWithFormat:@"The app will close now. Open it again to play %@.", name]
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [done addAction:[UIAlertAction actionWithTitle:@"OK"
+                                                 style:UIAlertActionStyleDefault
+                                               handler:^(UIAlertAction *a) {
+                                                   (void)a;
+                                                   exit(0);
+                                               }]];
+        [top presentViewController:done animated:YES completion:nil];
+    });
+}
+@end
+#pragma clang diagnostic pop
+
 // Single entry point for every captured key transition. UIKit presses and GCKeyboard
 // both report here; only real state changes are forwarded, so nothing is sent twice.
 static void keyChanged(long usage, bool down) {
     if (recordKey(usage, down)) {
         runOnMain(^{
-            gamepadKeyChanged(usage, down);
+            if (usage == 0x42) {  // F9 opens the chapter picker
+                if (down) {
+                    [[DRChapterUI shared] present];
+                }
+                return;
+            }
+            if (gPickerVisible) {
+                return;
+            }
+            if (gGamepadMode) {
+                gamepadKeyChanged(usage, down);
+            } else if (runnerReady()) {
+                injectKey(usage, down);
+            }
         });
     }
 }
@@ -1091,58 +1601,9 @@ static void installGCKeyboardHandler(void) {
     };
     ((void (*)(id, SEL, id))objc_msgSend)(input, sSet, [[handler copy] autorelease]);
     drLog("[setup] GCKeyboard handler installed");
-    activateVirtualGamepad();
-}
-
-// Writes what the runner's Objective-C classes look like, so key injection can be
-// targeted exactly if forwarding alone is not enough.
-static void logRunnerKeyInfo(void) {
-    Class ev = objc_getClass("EAGLView");
-    if (ev == Nil) {
-        drLog("[runner] EAGLView class not found");
-        return;
+    if (gGamepadMode) {
+        activateVirtualGamepad();
     }
-    const char *image = class_getImageName(ev);
-    drLog("[runner] image: %s", image ? image : "?");
-    drLog("[runner] EAGLView conforms to UIKeyInput: %d", (int)class_conformsToProtocol(ev, @protocol(UIKeyInput)));
-    if (image == NULL) {
-        return;
-    }
-    unsigned int nClasses = 0;
-    const char **names = objc_copyClassNamesForImage(image, &nClasses);
-    drLog("[runner] %u Objective-C classes in the executable", nClasses);
-    static const char *kw[] = {"key", "press", "input", "text", "gamepad", "controller", "responder", "hid", "virtual"};
-    int lines = 0;
-    for (unsigned int i = 0; i < nClasses && lines < 400; ++i) {
-        Class c = objc_getClass(names[i]);
-        if (c == Nil) {
-            continue;
-        }
-        unsigned int nm = 0;
-        Method *ms = class_copyMethodList(c, &nm);
-        bool header = false;
-        for (unsigned int m = 0; m < nm && lines < 400; ++m) {
-            const char *sel = sel_getName(method_getName(ms[m]));
-            bool hit = false;
-            for (size_t k = 0; k < sizeof(kw) / sizeof(kw[0]); ++k) {
-                if (strcasestr(sel, kw[k]) != NULL) {
-                    hit = true;
-                    break;
-                }
-            }
-            if (hit) {
-                if (!header) {
-                    drLog("[runner] class %s", names[i]);
-                    header = true;
-                    lines++;
-                }
-                drLog("[runner]    -%s", sel);
-                lines++;
-            }
-        }
-        free(ms);
-    }
-    free(names);
 }
 
 static void logAudioSession(void) {
@@ -1167,9 +1628,24 @@ static void installKeyboardSupport(void) {
                 usingBlock:^(NSNotification *note) {
                     (void)note;
                     installGCKeyboardHandler();
+                    if (gFirstActive == 0) {
+                        gFirstActive = [[NSProcessInfo processInfo] systemUptime];
+                        if (readChapterChoice() < 0) {
+                            // First run: offer the chapter picker once.
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                                           dispatch_get_main_queue(), ^{
+                                               for (int n = 1; n <= 9; ++n) {
+                                                   if (chapterAvailable(n)) {
+                                                       [[DRChapterUI shared] present];
+                                                       break;
+                                                   }
+                                               }
+                                           });
+                        }
+                    }
+                    [[DRChapterUI shared] attachGestureToKeyWindow];
                     if (!infoLogged.exchange(true)) {
                         logAudioSession();
-                        logRunnerKeyInfo();
                     }
                 }];
     [nc addObserverForName:@"GCKeyboardDidConnectNotification"
@@ -1195,7 +1671,7 @@ static void installKeyboardSupport(void) {
                     (void)note;
                     clearAllKeys();  // never leave a key "stuck" when losing focus
                     runOnMain(^{
-                        gamepadReleaseAll();
+                        releaseAllInput();
                     });
                 }];
 }
