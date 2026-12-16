@@ -15,7 +15,13 @@
 //  3. Chapter picker (F9, or hold three fingers on the screen)
 //     game_change() does nothing in the iOS runner, so the chapter is chosen here, saved,
 //     and applied on the next start.
-//  4. Diagnostics: Documents/arch_log.txt is rewritten on every launch.
+//  4. game_change(): replaced with a handler that saves the requested chapter and asks the
+//     runner to reload in-process; if that does not happen it asks to reopen the app.
+//     Optional empty marker files in Documents/:
+//       arch_gamepad_mode        keyboard drives a virtual gamepad instead of key injection
+//       arch_gamechange_off      leave game_change() alone
+//       arch_gamechange_restart  game_change(): save the chapter and ask to reopen (no in-process reload)
+//  5. Diagnostics: Documents/arch_log.txt is rewritten on every launch.
 //
 //  This file is compiled WITHOUT ARC (see project settings): keep it MRC-safe.
 //
@@ -435,8 +441,12 @@ static void selectChapterDir(int n) {
 }
 
 static bool isSaveName(const char *n) {
-    return strncasecmp(n, "filech", 6) == 0 || strcasecmp(n, "true_config.ini") == 0 ||
-           strcasecmp(n, "dr.ini") == 0 || strcasecmp(n, "config.ini") == 0 || strcasecmp(n, "keyconfig.ini") == 0;
+    size_t l = strlen(n);
+    bool ini = l > 4 && strcasecmp(n + l - 4, ".ini") == 0;
+    return strncasecmp(n, "filech", 6) == 0 || strcasecmp(n, "true_config.ini") == 0 || strcasecmp(n, "dr.ini") == 0 ||
+           (ini && (strncasecmp(n, "config", 6) == 0 || strncasecmp(n, "keyconfig", 9) == 0)) ||
+           strcasecmp(n, "steam_autocloud.vdf") == 0 || strcasecmp(n, "debug_save") == 0 ||
+           strcasecmp(n, "hiscore.dat") == 0;
 }
 
 // One-time move of an old flat Documents/ (game.ios, mus/, chapterN_mac/ ... next to the
@@ -489,6 +499,51 @@ static void migrateLegacyLayout(void) {
     }
 }
 
+// Moves save-like files that ended up in game/ (e.g. from an earlier migration) into saves/.
+// Never overwrites: a file that already exists in saves/ stays where it is.
+static void tidySaveFiles(void) {
+    std::vector<std::string> names;
+    DIR *d = opendir(gGameDir);
+    if (d == NULL) {
+        return;
+    }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] != '.' && isSaveName(e->d_name)) {
+            names.push_back(e->d_name);
+        }
+    }
+    closedir(d);
+    for (size_t i = 0; i < names.size(); ++i) {
+        char from[PATH_MAX];
+        char to[PATH_MAX];
+        struct stat st;
+        int n1 = snprintf(from, sizeof(from), "%s/%s", gGameDir, names[i].c_str());
+        int n2 = snprintf(to, sizeof(to), "%s/%s", gSavesDir, names[i].c_str());
+        if (n1 <= 0 || n2 <= 0 || (size_t)n1 >= sizeof(from) || (size_t)n2 >= sizeof(to) || orig_stat(to, &st) == 0) {
+            continue;
+        }
+        int r = rename(from, to);
+        drLog("[tidy] game/%s -> saves/ (%s)", names[i].c_str(), r == 0 ? "ok" : "FAILED");
+    }
+}
+
+// game_change("<dir>", "<exe>"): the chapter number if either argument names a chapterN folder
+// (single digit), otherwise 0, which means the launcher.
+static int chapterFromGameChangeArgs(const char *a0, const char *a1) {
+    const char *args[2] = {a0, a1};
+    for (int k = 0; k < 2; ++k) {
+        const char *p = args[k];
+        while (p != NULL && (p = strcasestr(p, "chapter")) != NULL) {
+            p += 7;
+            if (p[0] >= '1' && p[0] <= '9' && (p[1] < '0' || p[1] > '9')) {
+                return p[0] - '0';
+            }
+        }
+    }
+    return 0;
+}
+
 // ---- END PURE PATH LOGIC ----
 
 static bool audioRelated(const char *p) {
@@ -502,11 +557,22 @@ static bool dataRelated(const char *p) {
                          strcasestr(p, "chapter") != NULL);
 }
 
+static std::atomic<bool> gAwaitingReload{false};  // set while waiting for the runner to reload game.ios
+
+static bool endsWithNoCase(const char *s, const char *suffix) {
+    size_t ls = strlen(s), lx = strlen(suffix);
+    return ls >= lx && strcasecmp(s + ls - lx, suffix) == 0;
+}
+
 static std::atomic<int> gMissAnyLog{0};
 static std::atomic<int> gDataLog{0};
 
 // Called after the real call. `err` is errno captured right after it.
 static void traceFileOp(const char *op, const char *in, const char *redirected, bool failed, int err) {
+    if (in != NULL && gAwaitingReload.load() && endsWithNoCase(in, ".ios")) {
+        gAwaitingReload.store(false);
+        drLog("[gamechange] the runner is loading game data again: %s", in);
+    }
     if (redirected != NULL) {
         if (gRedirectLog.fetch_add(1) < 250) {
             drLog("[redirect] %s %s -> %s (%s errno=%d)", op, in, redirected, failed ? "FAILED" : "ok", failed ? err : 0);
@@ -762,6 +828,11 @@ static void installMainImageRebinds(void) {
 // Set when an (empty) file named Documents/arch_gamepad_mode exists: keyboard keys then
 // drive a virtual gamepad instead of injecting real keyboard events.
 static bool gGamepadMode = false;
+// Empty marker files in Documents/ (all optional):
+//   arch_gamechange_off      do not take over game_change() at all
+//   arch_gamechange_restart  on game_change(), skip the in-process reload: save the chapter and ask to restart
+static bool gGameChangeOff = false;
+static bool gGameChangeRestartOnly = false;
 
 static void logListing(const char *label, const char *dir, int maxEntries) {
     DIR *d = opendir(dir);
@@ -872,6 +943,7 @@ static void prepareSandboxStorage(void) {
         migrateLegacyLayout();
         mkdir(gGameDir, 0755);
         mkdir(gSavesDir, 0755);
+        tidySaveFiles();
 
         int chapter = readChapterChoice();
         selectChapterDir(chapter);
@@ -880,6 +952,10 @@ static void prepareSandboxStorage(void) {
         struct stat st;
         snprintf(flag, sizeof(flag), "%s/arch_gamepad_mode", gDocsDir);
         gGamepadMode = (orig_stat(flag, &st) == 0);
+        snprintf(flag, sizeof(flag), "%s/arch_gamechange_off", gDocsDir);
+        gGameChangeOff = (orig_stat(flag, &st) == 0);
+        snprintf(flag, sizeof(flag), "%s/arch_gamechange_restart", gDocsDir);
+        gGameChangeRestartOnly = (orig_stat(flag, &st) == 0);
 
         if (chdir(gGameDir) != 0) {
             NSLog(@"[SandboxSetup] WARNING: chdir to Documents/game failed (errno=%d)", errno);
@@ -896,6 +972,7 @@ static void prepareSandboxStorage(void) {
         }
         drLog("[setup] selected chapter = %d (%s)", chapter, gChapterDir[0] != '\0' ? gChapterDir : "launcher / game root");
         drLog("[setup] keyboard mode = %s", gGamepadMode ? "virtual gamepad" : "key injection");
+        drLog("[setup] game_change handling = %s", gGameChangeOff ? "off" : (gGameChangeRestartOnly ? "save + restart" : "in-process reload, restart as fallback"));
         logLayoutInventory();
 
         gPathsReady.store(true, std::memory_order_release);
@@ -1171,6 +1248,12 @@ static_assert(sizeof(RValue) == 16, "RValue must be 16 bytes");
 
 void F_KeyboardKeyPress(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
 void F_KeyboardKeyRelease(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
+void F_CheckKey(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
+void F_GameChange(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
+typedef void (*TRoutine)(RValue &, CInstance *, CInstance *, int, RValue *);
+void Function_Replace(const char *name, TRoutine routine);
+void Code_Function_Find(const char *name, int *index);
+const char *YYGetString(const RValue *base, int index);
 
 // ---- BEGIN HID MAP ----
 // USB HID keyboard usage -> GameMaker virtual-key code (the Windows VK values GameMaker
@@ -1242,6 +1325,64 @@ static int hidToVk(long u) {
 static int gVkHeld[256];  // how many physical keys hold each virtual key (main thread only)
 static std::atomic<int> gInjectLog{0};
 
+static NSTimer *gHoldTimer = nil;
+static std::atomic<int> gRepressLog{0};
+
+// keyboard_check(vk) as the game itself sees it.
+static bool runnerKeyIsDown(int vk) {
+    RValue arg;
+    RValue result;
+    memset(&arg, 0, sizeof(arg));
+    memset(&result, 0, sizeof(result));
+    arg.val = (double)vk;
+    arg.kind = 0;
+    F_CheckKey(result, NULL, NULL, 1, &arg);
+    // The runner may return the boolean as a real (1.0) or as an integer (1).
+    return result.val > 0.5 || result.v64 == 1;
+}
+
+// While physical keys are held, make sure the runner keeps seeing them as down. The runner
+// may treat an injected press as a one-off event; if it dropped the key, press it again.
+static void holdTick(void) {
+    bool any = false;
+    for (int vk = 1; vk < 256; ++vk) {
+        if (gVkHeld[vk] <= 0) {
+            continue;
+        }
+        any = true;
+        if (!runnerKeyIsDown(vk)) {
+            if (gRepressLog.fetch_add(1) < 40) {
+                drLog("[inject] re-press vk=%d (the runner had released it)", vk);
+            }
+            RValue arg;
+            RValue result;
+            memset(&arg, 0, sizeof(arg));
+            memset(&result, 0, sizeof(result));
+            arg.val = (double)vk;
+            arg.kind = 0;
+            F_KeyboardKeyPress(result, NULL, NULL, 1, &arg);
+        }
+    }
+    if (!any && gHoldTimer != nil) {
+        [gHoldTimer invalidate];
+        [gHoldTimer release];
+        gHoldTimer = nil;
+    }
+}
+
+static void startHoldTimer(void) {
+    if (gHoldTimer != nil) {
+        return;
+    }
+    gHoldTimer = [[NSTimer timerWithTimeInterval:1.0 / 120.0
+                                         repeats:YES
+                                           block:^(NSTimer *t) {
+                                               (void)t;
+                                               holdTick();
+                                           }] retain];
+    [[NSRunLoop mainRunLoop] addTimer:gHoldTimer forMode:NSRunLoopCommonModes];
+}
+
 static void injectVk(int vk, bool down) {
     if (vk <= 0 || vk >= 256) {
         return;
@@ -1269,6 +1410,7 @@ static void injectVk(int vk, bool down) {
     arg.kind = 0;  // VALUE_REAL
     if (down) {
         F_KeyboardKeyPress(result, NULL, NULL, 1, &arg);
+        startHoldTimer();
     } else {
         F_KeyboardKeyRelease(result, NULL, NULL, 1, &arg);
     }
@@ -1329,6 +1471,7 @@ static bool gPickerVisible = false;
 @interface DRChapterUI : NSObject
 + (DRChapterUI *)shared;
 - (void)present;
+- (void)promptRestartForChapter:(int)n;
 - (void)attachGestureToKeyWindow;
 @end
 
@@ -1435,6 +1578,13 @@ static bool gPickerVisible = false;
 - (void)choose:(int)n {
     bool ok = writeChapterChoice(n);
     drLog("[chapter] selected %d (saved=%d)", n, (int)ok);
+    [self promptRestartForChapter:n];
+}
+
+// The chapter is already saved. Tell the player, then close; iOS cannot relaunch an app by itself.
+- (void)promptRestartForChapter:(int)n {
+    gPickerVisible = true;
+    releaseAllInput();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIViewController *top = [self topViewController];
         if (top == nil) {
@@ -1456,6 +1606,75 @@ static bool gPickerVisible = false;
 }
 @end
 #pragma clang diagnostic pop
+
+// ---------------------------------------------------------------------------
+// game_change().
+// The launcher (and the chapters, to get back) call game_change(dir, exe); the iOS runner
+// registers it as "not supported". Function_Replace swaps the GML built-in for the function
+// below, which works out the requested chapter from the arguments and saves it. It then asks
+// the runner's own F_GameChange to reload in-process. If the runner does not load game data
+// again within a few seconds, the player is asked to reopen the app (the chapter is already
+// saved, so even a crash or a black screen lands in the right chapter next time).
+// ---------------------------------------------------------------------------
+
+static bool gGameChangeHooked = false;
+
+static void readStringArg(const RValue *arg, int argc, int i, char *out, size_t outSize) {
+    out[0] = '\0';
+    if (arg == NULL || i >= argc || (arg[i].kind & 0x00FFFFFF) != 1) {  // 1 = VALUE_STRING
+        return;
+    }
+    const char *str = YYGetString(arg, i);
+    if (str != NULL) {
+        strlcpy(out, str, outSize);
+    }
+}
+
+static void my_game_change(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg) {
+    memset(&Result, 0, sizeof(Result));
+    char a0[512];
+    char a1[512];
+    readStringArg(arg, argc, 0, a0, sizeof(a0));
+    readStringArg(arg, argc, 1, a1, sizeof(a1));
+    int n = chapterFromGameChangeArgs(a0, a1);
+    bool saved = writeChapterChoice(n);
+    selectChapterDir(n);
+    drLog("[gamechange] game_change(\"%s\", \"%s\") -> %s %d (saved=%d)", a0, a1, n > 0 ? "chapter" : "launcher", n, (int)saved);
+
+    if (gGameChangeRestartOnly) {
+        [[DRChapterUI shared] promptRestartForChapter:n];
+        return;
+    }
+    gAwaitingReload.store(true);
+    F_GameChange(Result, selfinst, otherinst, argc, arg);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (gAwaitingReload.exchange(false)) {
+            drLog("[gamechange] no reload detected after 5 s: asking the player to reopen the app");
+            [[DRChapterUI shared] promptRestartForChapter:n];
+        }
+    });
+}
+
+static void installGameChangeHook(int attempt) {
+    if (gGameChangeHooked || gGameChangeOff) {
+        return;
+    }
+    int index = -1;
+    Code_Function_Find("game_change", &index);
+    if (index < 0) {
+        if (attempt < 20) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                installGameChangeHook(attempt + 1);
+            });
+        } else {
+            drLog("[gamechange] game_change is not registered in this runner: nothing to hook");
+        }
+        return;
+    }
+    Function_Replace("game_change", my_game_change);
+    gGameChangeHooked = true;
+    drLog("[gamechange] game_change hooked (function index %d)", index);
+}
 
 // Single entry point for every captured key transition. UIKit presses and GCKeyboard
 // both report here; only real state changes are forwarded, so nothing is sent twice.
@@ -1630,6 +1849,10 @@ static void installKeyboardSupport(void) {
                     installGCKeyboardHandler();
                     if (gFirstActive == 0) {
                         gFirstActive = [[NSProcessInfo processInfo] systemUptime];
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                                       dispatch_get_main_queue(), ^{
+                                           installGameChangeHook(0);
+                                       });
                         if (readChapterChoice() < 0) {
                             // First run: offer the chapter picker once.
                             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
