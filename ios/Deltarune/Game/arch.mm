@@ -16,9 +16,11 @@
 //     game_change() does nothing in the iOS runner, so the chapter is chosen here, saved,
 //     and applied on the next start.
 //  4. game_change(): replaced with a handler that saves the requested chapter and asks the
-//     player to reopen the app. keyboard_check()/keyboard_check_direct() are wrapped so a held key
-//     stays down. Optional empty marker files in Documents/:
+//     player to reopen the app. keyboard_check / _pressed / _released / _direct / _clear are
+//     replaced by a complete keyboard backend (see "Keyboard backend" below).
+//     Optional empty marker files in Documents/:
 //       arch_gamepad_mode          keyboard drives a virtual gamepad instead of key injection
+//       arch_keyboard_compat       never use the own keyboard backend (runner's pressed/released events)
 //       arch_gamechange_off        leave game_change() alone
 //       arch_gamechange_inprocess  EXPERIMENTAL: also ask the runner to reload game data in-process
 //  5. Diagnostics: Documents/arch_log.txt (previous session: arch_log_prev.txt).
@@ -44,6 +46,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <climits>
+#include <time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
@@ -90,6 +94,10 @@ static void drLog(const char *fmt, ...) {
     ssize_t w = write(fd, buf, (size_t)n);
     (void)w;
     errno = savedErrno;
+}
+
+static uint64_t nowNs(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
 // ============================================================================
@@ -594,6 +602,23 @@ static void traceFileOp(const char *op, const char *in, const char *redirected, 
     }
 }
 
+static std::atomic<uint64_t> gHookCalls{0};
+static std::atomic<uint64_t> gHookNs{0};
+static std::atomic<uint64_t> gHookMaxNs{0};
+
+// redirectPath() with timing, so the log can show whether file redirection costs any frame time.
+static bool timedRedirect(const char *in, int intent, char *out, size_t outSize) {
+    uint64_t t0 = nowNs();
+    bool r = redirectPath(in, intent, out, outSize);
+    uint64_t dt = nowNs() - t0;
+    gHookCalls.fetch_add(1, std::memory_order_relaxed);
+    gHookNs.fetch_add(dt, std::memory_order_relaxed);
+    uint64_t prev = gHookMaxNs.load(std::memory_order_relaxed);
+    while (dt > prev && !gHookMaxNs.compare_exchange_weak(prev, dt, std::memory_order_relaxed)) {
+    }
+    return r;
+}
+
 static int hooked_open(const char *path, int oflag, ...) {
     mode_t mode = 0;
     if (oflag & O_CREAT) {
@@ -604,7 +629,7 @@ static int hooked_open(const char *path, int oflag, ...) {
     }
     char buf[PATH_MAX];
     int intent = (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) ? INTENT_WRITE : INTENT_READ;
-    bool did = redirectPath(path, intent, buf, sizeof(buf));
+    bool did = timedRedirect(path, intent, buf, sizeof(buf));
     const char *target = did ? buf : path;
     int fd = (oflag & O_CREAT) ? orig_open(target, oflag, mode) : orig_open(target, oflag);
     int e = errno;
@@ -618,7 +643,7 @@ static FILE *hooked_fopen(const char *__restrict path, const char *__restrict mo
     int intent = (mode != NULL && (strchr(mode, 'w') != NULL || strchr(mode, 'a') != NULL || strchr(mode, '+') != NULL))
                      ? INTENT_WRITE
                      : INTENT_READ;
-    bool did = redirectPath(path, intent, buf, sizeof(buf));
+    bool did = timedRedirect(path, intent, buf, sizeof(buf));
     FILE *f = orig_fopen(did ? buf : path, mode);
     int e = errno;
     traceFileOp("fopen", path, did ? buf : NULL, f == NULL, e);
@@ -628,7 +653,7 @@ static FILE *hooked_fopen(const char *__restrict path, const char *__restrict mo
 
 static int hooked_stat(const char *__restrict path, struct stat *__restrict st) {
     char buf[PATH_MAX];
-    bool did = redirectPath(path, INTENT_READ, buf, sizeof(buf));
+    bool did = timedRedirect(path, INTENT_READ, buf, sizeof(buf));
     int r = orig_stat(did ? buf : path, st);
     int e = errno;
     traceFileOp("stat", path, did ? buf : NULL, r != 0, e);
@@ -638,7 +663,7 @@ static int hooked_stat(const char *__restrict path, struct stat *__restrict st) 
 
 static int hooked_lstat(const char *__restrict path, struct stat *__restrict st) {
     char buf[PATH_MAX];
-    bool did = redirectPath(path, INTENT_READ, buf, sizeof(buf));
+    bool did = timedRedirect(path, INTENT_READ, buf, sizeof(buf));
     int r = orig_lstat(did ? buf : path, st);
     int e = errno;
     traceFileOp("lstat", path, did ? buf : NULL, r != 0, e);
@@ -648,7 +673,7 @@ static int hooked_lstat(const char *__restrict path, struct stat *__restrict st)
 
 static int hooked_access(const char *path, int amode) {
     char buf[PATH_MAX];
-    bool did = redirectPath(path, INTENT_READ, buf, sizeof(buf));
+    bool did = timedRedirect(path, INTENT_READ, buf, sizeof(buf));
     int r = orig_access(did ? buf : path, amode);
     int e = errno;
     traceFileOp("access", path, did ? buf : NULL, r != 0, e);
@@ -832,6 +857,8 @@ static bool gGamepadMode = false;
 //   arch_gamechange_off        do not take over game_change() at all
 //   arch_gamechange_inprocess  EXPERIMENTAL: on game_change(), also ask the runner to reload in-process
 static bool gGameChangeOff = false;
+// arch_keyboard_compat: never use the own keyboard backend (keep the runner's pressed/released events).
+static bool gKeyboardCompat = false;
 static bool gGameChangeInProcess = false;
 
 static void logListing(const char *label, const char *dir, int maxEntries) {
@@ -955,6 +982,8 @@ static void prepareSandboxStorage(void) {
         struct stat st;
         snprintf(flag, sizeof(flag), "%s/arch_gamepad_mode", gDocsDir);
         gGamepadMode = (orig_stat(flag, &st) == 0);
+        snprintf(flag, sizeof(flag), "%s/arch_keyboard_compat", gDocsDir);
+        gKeyboardCompat = (orig_stat(flag, &st) == 0);
         snprintf(flag, sizeof(flag), "%s/arch_gamechange_off", gDocsDir);
         gGameChangeOff = (orig_stat(flag, &st) == 0);
         snprintf(flag, sizeof(flag), "%s/arch_gamechange_inprocess", gDocsDir);
@@ -974,7 +1003,7 @@ static void prepareSandboxStorage(void) {
             drLog("[setup] bundle prefix %d = %s", i, gBundlePrefix[i]);
         }
         drLog("[setup] selected chapter = %d (%s)", chapter, gChapterDir[0] != '\0' ? gChapterDir : "launcher / game root");
-        drLog("[setup] keyboard mode = %s", gGamepadMode ? "virtual gamepad" : "key injection");
+        drLog("[setup] keyboard mode = %s", gGamepadMode ? "virtual gamepad" : (gKeyboardCompat ? "key injection, compatibility mode forced" : "key injection, own backend when the frame counter is usable"));
         drLog("[setup] game_change handling = %s", gGameChangeOff ? "off" : (gGameChangeInProcess ? "experimental in-process reload, restart as fallback" : "save chapter + restart prompt"));
         logLayoutInventory();
 
@@ -1254,6 +1283,12 @@ void F_KeyboardKeyRelease(RValue &Result, CInstance *selfinst, CInstance *otheri
 void F_CheckKey(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
 void F_CheckKeyDirect(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
 int YYGetInt32(const RValue *base, int index);
+void F_CheckKeyPressed(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
+void F_CheckKeyReleased(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
+void F_KeyboardClear(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
+void IO_Key_Last_Set(int key);
+void IO_Key_Current_Set(int key);
+extern "C" volatile int g_IOFrameCount;  // the runner's per-step counter (validated at run time)
 void F_GameChange(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
 typedef void (*TRoutine)(RValue &, CInstance *, CInstance *, int, RValue *);
 void Function_Replace(const char *name, TRoutine routine);
@@ -1331,19 +1366,67 @@ static std::atomic<int> gVkHeld[256];  // how many physical keys hold each virtu
 static std::atomic<int> gInjectLog{0};
 
 // ---------------------------------------------------------------------------
-// Held keys.
-// The runner forgets an injected key after about one step, so it cannot be used to represent a
-// key that stays down. Instead the key is injected once when it goes down and once when it goes
-// up (giving the game exactly one "pressed" and one "released" event), and GML's
-// keyboard_check / keyboard_check_direct are wrapped to also answer "yes" while the physical
-// key is held. Nothing is re-pressed, so no extra press events are ever generated.
+// Keyboard backend.
+// The iOS runner has no hardware-keyboard layer: it forgets an injected key after about one
+// step and clears "pressed" events on its own schedule, so a press that arrives in the middle of
+// a step can be lost. This is the missing layer, supplied from outside:
+//   * every physical key transition is recorded here (held state + pressed/released events);
+//   * keyboard_check / _pressed / _released / _direct / _clear are replaced by wrappers that
+//     answer from this state;
+//   * events are committed once per game step, using the runner's frame counter g_IOFrameCount,
+//     exactly as the PC runner does: a press is visible for the whole step that follows it,
+//     and only that step.
+// The frame counter is validated at run time. If it does not behave like a step counter, or
+// stops, the code falls back to "compatibility mode": the key is injected into the runner once
+// per transition and only keyboard_check is answered here.
 // ---------------------------------------------------------------------------
 
-static std::atomic<int> gHeldOverrideLog{0};
+// ---- BEGIN KB BACKEND ----
+
+static std::mutex gEdgeMutex;
+static bool gPendingPressed[256];   // happened since the last commit
+static bool gPendingReleased[256];
+static bool gActivePressed[256];    // visible during the current game step
+static bool gActiveReleased[256];
+static uint64_t gPressedAtNs[256];  // when the key went down, for the latency log
+static int gClearedP1[256];         // (frame + 1) in which keyboard_clear(vk) last ran; 0 = never
+static int gClearAllP1 = 0;
+static bool gHaveCommit = false;
+static int gCommitFrame = 0;
+static uint64_t gLastChangeNs = 0;
+static std::atomic<bool> gOwnBackend{false};
+static std::atomic<uint64_t> gQueryCount{0};
+static std::atomic<int> gKbLog{0};
+static std::atomic<int> gLatencyLog{0};
 
 static bool anyKeyHeld(void) {
     for (int vk = 1; vk < 256; ++vk) {
         if (gVkHeld[vk] > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int firstHeldVk(void) {
+    for (int vk = 1; vk < 256; ++vk) {
+        if (gVkHeld[vk] > 0) {
+            return vk;
+        }
+    }
+    return 0;
+}
+
+static bool heldNow(int vk) {
+    if (vk == 1) {  // vk_anykey
+        return anyKeyHeld();
+    }
+    return vk > 1 && vk < 256 && gVkHeld[vk] > 0;
+}
+
+static bool anyTrue(const bool *flags) {
+    for (int vk = 1; vk < 256; ++vk) {
+        if (flags[vk]) {
             return true;
         }
     }
@@ -1380,9 +1463,81 @@ static bool resultIsTrue(const RValue &Result) {
     }
 }
 
-// Combines the runner's answer with the physical key state.
-//   vk_anykey (1): true while any key is held     vk_nokey (0): false while any key is held
-static void applyHeldState(RValue &Result, int argc, const RValue *arg) {
+// --- frame counter validation --------------------------------------------------------------
+static struct {
+    bool decided = false;
+    bool valid = false;
+    uint64_t firstNs = 0;
+    int last = 0;
+    int changes = 0;
+    bool decreased = false;
+} gProbe;
+
+// Called on every keyboard query until the counter has been judged (about 2 s of play).
+static void probeFrameCounter(void) {
+    if (gProbe.decided) {
+        return;
+    }
+    uint64_t now = nowNs();
+    int f = g_IOFrameCount;
+    if (gProbe.firstNs == 0) {
+        gProbe.firstNs = now;
+        gProbe.last = f;
+        return;
+    }
+    if (f != gProbe.last) {
+        if (f < gProbe.last) {
+            gProbe.decreased = true;
+        }
+        gProbe.changes++;
+        gProbe.last = f;
+    }
+    double secs = (double)(now - gProbe.firstNs) / 1e9;
+    if (secs < 2.0) {
+        return;
+    }
+    double rate = (double)gProbe.changes / secs;
+    gProbe.decided = true;
+    gProbe.valid = !gProbe.decreased && rate >= 5.0 && rate <= 130.0;
+    drLog("[kb] frame counter g_IOFrameCount: %.1f changes/s over %.1f s, decreased=%d -> %s", rate, secs,
+          (int)gProbe.decreased, gProbe.valid ? "usable" : "NOT usable");
+    if (gProbe.valid && !gKeyboardCompat) {
+        gOwnBackend.store(true, std::memory_order_release);
+        drLog("[kb] own keyboard backend ACTIVE (events are committed once per game step)");
+    } else {
+        drLog("[kb] staying in compatibility mode%s", gKeyboardCompat ? " (forced by arch_keyboard_compat)" : "");
+    }
+}
+
+// --- per-step commit (caller holds gEdgeMutex) ----------------------------------------------
+static void commitIfNewFrame(int f, uint64_t now) {
+    if (gHaveCommit && f == gCommitFrame) {
+        return;
+    }
+    gHaveCommit = true;
+    gCommitFrame = f;
+    gLastChangeNs = now;
+    for (int vk = 1; vk < 256; ++vk) {
+        if (gPendingPressed[vk] && gPressedAtNs[vk] != 0) {
+            if (gLatencyLog.fetch_add(1) < 40) {
+                drLog("[latency] vk=%d pressed -> first game step that could see it: %.1f ms", vk,
+                      (double)(now - gPressedAtNs[vk]) / 1e6);
+            }
+            gPressedAtNs[vk] = 0;
+        }
+    }
+    memcpy(gActivePressed, gPendingPressed, sizeof(gActivePressed));
+    memcpy(gActiveReleased, gPendingReleased, sizeof(gActiveReleased));
+    memset(gPendingPressed, 0, sizeof(gPendingPressed));
+    memset(gPendingReleased, 0, sizeof(gPendingReleased));
+}
+
+// --- answering the game's queries -------------------------------------------------------------
+enum KbQuery { KQ_CHECK = 0, KQ_PRESSED = 1, KQ_RELEASED = 2 };
+
+static void kbAnswer(RValue &Result, int argc, const RValue *arg, KbQuery q) {
+    gQueryCount.fetch_add(1, std::memory_order_relaxed);
+    probeFrameCounter();
     if (arg == NULL || argc < 1) {
         return;
     }
@@ -1392,29 +1547,157 @@ static void applyHeldState(RValue &Result, int argc, const RValue *arg) {
     }
     int vk = YYGetInt32(arg, 0);
     bool answer = resultIsTrue(Result);
-    if (vk == 0) {
-        if (answer && anyKeyHeld()) {
-            setResultBool(Result, false);
+    bool value = answer;
+    bool own = gOwnBackend.load(std::memory_order_acquire);
+
+    if (own) {
+        std::lock_guard<std::mutex> lock(gEdgeMutex);
+        uint64_t now = nowNs();
+        int f = g_IOFrameCount;
+        bool sameFrame = gHaveCommit && f == gCommitFrame;
+        if (sameFrame && now - gLastChangeNs > 500000000ull) {
+            // The counter has been standing still while the game keeps asking: it is not a step counter.
+            gOwnBackend.store(false, std::memory_order_release);
+            own = false;
+            drLog("[kb] frame counter stopped changing: falling back to compatibility mode");
+        } else {
+            commitIfNewFrame(f, now);
+            bool cleared = gClearAllP1 == f + 1 || (vk > 1 && vk < 256 && gClearedP1[vk] == f + 1);
+            if (cleared) {
+                value = false;  // keyboard_clear() earlier in this same step
+            } else if (q == KQ_CHECK) {
+                value = (vk == 0) ? (answer && !anyKeyHeld()) : (answer || heldNow(vk));
+            } else if (q == KQ_PRESSED) {
+                if (vk == 1) {
+                    value = answer || anyTrue(gActivePressed);
+                } else if (vk > 1 && vk < 256) {
+                    value = answer || gActivePressed[vk];
+                }
+            } else {
+                if (vk == 1) {
+                    value = answer || anyTrue(gActiveReleased);
+                } else if (vk > 1 && vk < 256) {
+                    value = answer || gActiveReleased[vk];
+                }
+            }
         }
-        return;
     }
-    bool held = (vk == 1) ? anyKeyHeld() : (vk > 1 && vk < 256 && gVkHeld[vk] > 0);
-    if (held && !answer) {
-        if (gHeldOverrideLog.fetch_add(1) < 30) {
-            drLog("[keyhold] keyboard_check(%d): the runner said released, key is held -> true", vk);
+    if (!own && q == KQ_CHECK) {  // compatibility mode: only the held state is added
+        if (vk == 0) {
+            if (answer && anyKeyHeld()) {
+                value = false;
+            }
+        } else if (!answer && heldNow(vk)) {
+            value = true;
         }
-        setResultBool(Result, true);
+    }
+    if (value != answer) {
+        if (gKbLog.fetch_add(1) < 30) {
+            drLog("[kb] %s(%d): runner said %d, answered %d (%s)", q == KQ_CHECK ? "check" : (q == KQ_PRESSED ? "pressed" : "released"),
+                  vk, (int)answer, (int)value, own ? "own backend" : "compatibility");
+        }
+        setResultBool(Result, value);
     }
 }
 
 static void my_keyboard_check(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg) {
+    static std::atomic<bool> seen{false};
+    if (!seen.exchange(true)) {
+        drLog("[hook] keyboard_check is now being called through the replacement");
+    }
     F_CheckKey(Result, selfinst, otherinst, argc, arg);
-    applyHeldState(Result, argc, arg);
+    kbAnswer(Result, argc, arg, KQ_CHECK);
 }
 
 static void my_keyboard_check_direct(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg) {
+    static std::atomic<bool> seen{false};
+    if (!seen.exchange(true)) {
+        drLog("[hook] keyboard_check_direct is now being called through the replacement");
+    }
     F_CheckKeyDirect(Result, selfinst, otherinst, argc, arg);
-    applyHeldState(Result, argc, arg);
+    kbAnswer(Result, argc, arg, KQ_CHECK);
+}
+
+static void my_keyboard_check_pressed(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg) {
+    static std::atomic<bool> seen{false};
+    if (!seen.exchange(true)) {
+        drLog("[hook] keyboard_check_pressed is now being called through the replacement");
+    }
+    F_CheckKeyPressed(Result, selfinst, otherinst, argc, arg);
+    kbAnswer(Result, argc, arg, KQ_PRESSED);
+}
+
+static void my_keyboard_check_released(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg) {
+    static std::atomic<bool> seen{false};
+    if (!seen.exchange(true)) {
+        drLog("[hook] keyboard_check_released is now being called through the replacement");
+    }
+    F_CheckKeyReleased(Result, selfinst, otherinst, argc, arg);
+    kbAnswer(Result, argc, arg, KQ_RELEASED);
+}
+
+// keyboard_clear(vk): like the PC runner, the key reads as "up and not pressed" for the rest of
+// this step only; a key that is still held is down again in the next step.
+static void my_keyboard_clear(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg) {
+    static std::atomic<bool> seen{false};
+    if (!seen.exchange(true)) {
+        drLog("[hook] keyboard_clear is now being called through the replacement");
+    }
+    F_KeyboardClear(Result, selfinst, otherinst, argc, arg);
+    if (!gOwnBackend.load(std::memory_order_acquire) || arg == NULL || argc < 1) {
+        return;
+    }
+    unsigned int kind = arg[0].kind & 0x00FFFFFF;
+    if (kind != 0 && kind != 7 && kind != 10 && kind != 13) {
+        return;
+    }
+    int vk = YYGetInt32(arg, 0);
+    std::lock_guard<std::mutex> lock(gEdgeMutex);
+    int f = g_IOFrameCount;
+    if (vk == 1) {
+        gClearAllP1 = f + 1;
+        memset(gActivePressed, 0, sizeof(gActivePressed));
+        memset(gActiveReleased, 0, sizeof(gActiveReleased));
+    } else if (vk > 1 && vk < 256) {
+        gClearedP1[vk] = f + 1;
+        gActivePressed[vk] = false;
+        gActiveReleased[vk] = false;
+    }
+}
+
+// --- physical key transitions ------------------------------------------------------------------
+// Called once for every real up<->down transition of a virtual key.
+static void kbOnKeyTransition(int vk, bool down) {
+    if (gOwnBackend.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard<std::mutex> lock(gEdgeMutex);
+            if (down) {
+                gPendingPressed[vk] = true;
+                gPressedAtNs[vk] = nowNs();
+            } else {
+                gPendingReleased[vk] = true;
+            }
+        }
+        if (down) {
+            IO_Key_Current_Set(vk);  // keyboard_key
+            IO_Key_Last_Set(vk);     // keyboard_lastkey
+        } else {
+            IO_Key_Current_Set(firstHeldVk());
+        }
+        return;
+    }
+    // Compatibility mode: let the runner see one press / one release.
+    RValue arg;
+    RValue result;
+    memset(&arg, 0, sizeof(arg));
+    memset(&result, 0, sizeof(result));
+    arg.val = (double)vk;
+    arg.kind = 0;  // VALUE_REAL
+    if (down) {
+        F_KeyboardKeyPress(result, NULL, NULL, 1, &arg);
+    } else {
+        F_KeyboardKeyRelease(result, NULL, NULL, 1, &arg);
+    }
 }
 
 static void injectVk(int vk, bool down) {
@@ -1434,19 +1717,9 @@ static void injectVk(int vk, bool down) {
         }
     }
     if (gInjectLog.fetch_add(1) < 60) {
-        drLog("[inject] vk=%d %s", vk, down ? "down" : "up");
+        drLog("[inject] vk=%d %s (%s)", vk, down ? "down" : "up", gOwnBackend.load() ? "own backend" : "compatibility");
     }
-    RValue arg;
-    RValue result;
-    memset(&arg, 0, sizeof(arg));
-    memset(&result, 0, sizeof(result));
-    arg.val = (double)vk;
-    arg.kind = 0;  // VALUE_REAL
-    if (down) {
-        F_KeyboardKeyPress(result, NULL, NULL, 1, &arg);
-    } else {
-        F_KeyboardKeyRelease(result, NULL, NULL, 1, &arg);
-    }
+    kbOnKeyTransition(vk, down);
 }
 
 static void injectKey(long usage, bool down) {
@@ -1473,6 +1746,8 @@ static void injectReleaseAll(void) {
         }
     }
 }
+
+// ---- END KB BACKEND ----
 
 static void releaseAllInput(void) {
     injectReleaseAll();
@@ -1707,6 +1982,9 @@ static void installRunnerHooks(int attempt) {
     bool needChange = !gGameChangeHooked && !gGameChangeOff;
     if (needKeys && hookBuiltin("keyboard_check", my_keyboard_check)) {
         hookBuiltin("keyboard_check_direct", my_keyboard_check_direct);
+        hookBuiltin("keyboard_check_pressed", my_keyboard_check_pressed);
+        hookBuiltin("keyboard_check_released", my_keyboard_check_released);
+        hookBuiltin("keyboard_clear", my_keyboard_clear);
         gKeyHooksInstalled = true;
         needKeys = false;
     }
@@ -1715,8 +1993,8 @@ static void installRunnerHooks(int attempt) {
         needChange = false;
     }
     if (needKeys || needChange) {
-        if (attempt < 20) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (attempt < 80) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 installRunnerHooks(attempt + 1);
             });
         } else {
@@ -1880,6 +2158,37 @@ static void logAudioSession(void) {
           [s.category UTF8String], [s.mode UTF8String], (int)s.isOtherAudioPlaying, (double)s.outputVolume);
 }
 
+// Every 2 s for the first ~80 s: how fast the game ticks, how busy the keyboard layer is, and what the
+// file redirection costs. Tells keyboard latency apart from plain game slowness.
+static void startPerfReporter(void) {
+    static int lines = 0;
+    static uint64_t lastNs = nowNs();
+    static uint64_t lastQueries = 0;
+    static int lastFrame = g_IOFrameCount;
+    NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:2.0
+                                                     repeats:YES
+                                                       block:^(NSTimer *t) {
+                                                           uint64_t now = nowNs();
+                                                           double dt = (double)(now - lastNs) / 1e9;
+                                                           lastNs = now;
+                                                           uint64_t q = gQueryCount.load();
+                                                           int f = g_IOFrameCount;
+                                                           uint64_t calls = gHookCalls.exchange(0);
+                                                           uint64_t ns = gHookNs.exchange(0);
+                                                           uint64_t mx = gHookMaxNs.exchange(0);
+                                                           drLog("[perf] game keyboard queries/s=%.0f  frame counter/s=%.1f  file hooks: %llu calls, %.2f ms total, %.2f ms worst  backend=%s",
+                                                                 (double)(q - lastQueries) / dt, (double)(f - lastFrame) / dt,
+                                                                 (unsigned long long)calls, (double)ns / 1e6, (double)mx / 1e6,
+                                                                 gOwnBackend.load() ? "own" : "compat");
+                                                           lastQueries = q;
+                                                           lastFrame = f;
+                                                           if (++lines >= 40) {
+                                                               [t invalidate];
+                                                           }
+                                                       }];
+    (void)timer;
+}
+
 static void installKeyboardSupport(void) {
     Method m = class_getInstanceMethod([UIApplication class], @selector(sendEvent:));
     if (m != NULL) {
@@ -1898,7 +2207,8 @@ static void installKeyboardSupport(void) {
                     installGCKeyboardHandler();
                     if (gFirstActive == 0) {
                         gFirstActive = [[NSProcessInfo processInfo] systemUptime];
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                        startPerfReporter();
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                                        dispatch_get_main_queue(), ^{
                                            installRunnerHooks(0);
                                        });
