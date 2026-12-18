@@ -23,7 +23,8 @@
 //       arch_keyboard_compat       never use the own keyboard backend (runner's pressed/released events)
 //       arch_gamechange_off        leave game_change() alone
 //       arch_gamechange_inprocess  EXPERIMENTAL: also ask the runner to reload game data in-process
-//  5. Diagnostics: Documents/arch_log.txt (previous session: arch_log_prev.txt).
+//  5. Diagnostics: Documents/arch_log.txt (previous session: arch_log_prev.txt), including a call
+//     tracer for launch-related GameMaker functions ([trace] lines).
 //
 //  This file is compiled WITHOUT ARC (see project settings): keep it MRC-safe.
 //
@@ -859,6 +860,8 @@ static bool gGamepadMode = false;
 static bool gGameChangeOff = false;
 // arch_keyboard_compat: never use the own keyboard backend (keep the runner's pressed/released events).
 static bool gKeyboardCompat = false;
+// Set when the previous run began tracing but never finished (it crashed): tracing is then skipped.
+static bool gSkipTrace = false;
 static bool gGameChangeInProcess = false;
 
 static void logListing(const char *label, const char *dir, int maxEntries) {
@@ -982,6 +985,8 @@ static void prepareSandboxStorage(void) {
         struct stat st;
         snprintf(flag, sizeof(flag), "%s/arch_gamepad_mode", gDocsDir);
         gGamepadMode = (orig_stat(flag, &st) == 0);
+        snprintf(flag, sizeof(flag), "%s/.arch_trace_pending", gSavesDir);
+        gSkipTrace = (orig_stat(flag, &st) == 0);
         snprintf(flag, sizeof(flag), "%s/arch_keyboard_compat", gDocsDir);
         gKeyboardCompat = (orig_stat(flag, &st) == 0);
         snprintf(flag, sizeof(flag), "%s/arch_gamechange_off", gDocsDir);
@@ -1288,6 +1293,9 @@ void F_CheckKeyReleased(RValue &Result, CInstance *selfinst, CInstance *otherins
 void F_KeyboardClear(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
 void IO_Key_Last_Set(int key);
 void IO_Key_Current_Set(int key);
+void Code_Function_GET_the_function(int index, const char **name, void **routine, int *argc);
+void F_Platform_Function_Not_Supported(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
+void F_Function_Not_Supported(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
 extern "C" volatile int g_IOFrameCount;  // the runner's per-step counter (validated at run time)
 void F_GameChange(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
 typedef void (*TRoutine)(RValue &, CInstance *, CInstance *, int, RValue *);
@@ -1963,6 +1971,186 @@ static void my_game_change(RValue &Result, CInstance *selfinst, CInstance *other
     });
 }
 
+// ---------------------------------------------------------------------------
+// Call tracer (diagnostics).
+// Logs the arguments of a curated set of GameMaker built-ins (game_*, room_*, window_*,
+// execute_*, url_open*, show_*) so the log shows what the launcher does when a chapter is
+// picked. Every traced function is forwarded to the routine that was registered for it,
+// read from the runner's own function table, so behaviour is unchanged. Each function logs
+// at most 4 calls per "epoch"; an epoch starts at launch and again on every touch or
+// confirm key press.
+// ---------------------------------------------------------------------------
+
+// ---- BEGIN TRACE CORE ----
+
+static const int kTraceSlots = 40;
+
+struct TraceSlot {
+    const char *name;
+    TRoutine orig;
+    int count;
+    int epoch;
+};
+static TraceSlot gTraceSlots[kTraceSlots];
+static int gTraceUsed = 0;
+static std::atomic<int> gTraceEpoch{1};
+static std::atomic<int> gTraceLines{0};
+
+static void describeArg(const RValue &a, char *out, size_t n) {
+    switch (a.kind & 0x00FFFFFF) {
+        case 0:
+            snprintf(out, n, "%g", a.val);
+            break;
+        case 7:
+            snprintf(out, n, "%d", a.v32);
+            break;
+        case 10:
+            snprintf(out, n, "%lld", a.v64);
+            break;
+        case 13:
+            snprintf(out, n, "%s", a.val > 0.5 ? "true" : "false");
+            break;
+        case 1: {  // string
+            const char *str = YYGetString(&a, 0);
+            if (str == NULL) {
+                snprintf(out, n, "\"\"");
+                break;
+            }
+            size_t pos = 0;
+            if (pos + 1 < n) {
+                out[pos++] = '"';
+            }
+            for (size_t i = 0; str[i] != '\0' && i < 100 && pos + 2 < n; ++i) {
+                unsigned char c = (unsigned char)str[i];
+                out[pos++] = (c < 32 || c == 127) ? '?' : (char)c;
+            }
+            if (pos + 1 < n) {
+                out[pos++] = '"';
+            }
+            out[pos] = '\0';
+            break;
+        }
+        default:
+            snprintf(out, n, "<kind %u>", a.kind & 0x00FFFFFF);
+            break;
+    }
+}
+
+static void traceCall(int slot, int argc, const RValue *arg) {
+    TraceSlot &t = gTraceSlots[slot];
+    int epoch = gTraceEpoch.load();
+    if (t.epoch != epoch) {
+        t.epoch = epoch;
+        t.count = 0;
+    }
+    if (t.count++ >= 4 || gTraceLines.fetch_add(1) >= 400) {
+        return;
+    }
+    char line[700];
+    int pos = snprintf(line, sizeof(line), "[trace] %s(", t.name);
+    for (int i = 0; i < argc && i < 4 && arg != NULL; ++i) {
+        char buf[140];
+        describeArg(arg[i], buf, sizeof(buf));
+        if (pos > 0 && pos < (int)sizeof(line)) {
+            pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%s%s", i ? ", " : "", buf);
+        }
+    }
+    if (pos > 0 && pos < (int)sizeof(line) - 2) {
+        line[pos++] = ')';
+        line[pos] = '\0';
+    }
+    drLog("%s (argc=%d)", line, argc);
+}
+
+template <int I>
+static void traceTramp(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg) {
+    traceCall(I, argc, arg);
+    gTraceSlots[I].orig(Result, selfinst, otherinst, argc, arg);
+}
+
+static const TRoutine kTraceTramps[kTraceSlots] = {&traceTramp<0>, &traceTramp<1>, &traceTramp<2>, &traceTramp<3>, &traceTramp<4>, &traceTramp<5>, &traceTramp<6>, &traceTramp<7>, &traceTramp<8>, &traceTramp<9>, &traceTramp<10>, &traceTramp<11>, &traceTramp<12>, &traceTramp<13>, &traceTramp<14>, &traceTramp<15>, &traceTramp<16>, &traceTramp<17>, &traceTramp<18>, &traceTramp<19>, &traceTramp<20>, &traceTramp<21>, &traceTramp<22>, &traceTramp<23>, &traceTramp<24>, &traceTramp<25>, &traceTramp<26>, &traceTramp<27>, &traceTramp<28>, &traceTramp<29>, &traceTramp<30>, &traceTramp<31>, &traceTramp<32>, &traceTramp<33>, &traceTramp<34>, &traceTramp<35>, &traceTramp<36>, &traceTramp<37>, &traceTramp<38>, &traceTramp<39>};
+
+// ---- END TRACE CORE ----
+
+static const char *const kTraceNames[] = {
+    "game_restart", "game_end", "game_load", "game_save",
+    "room_goto", "room_goto_next", "room_goto_previous", "room_restart",
+    "window_set_visible", "window_set_fullscreen", "window_set_caption", "window_set_size",
+    "execute_program", "execute_shell", "url_open", "url_open_ext", "url_open_full",
+    "show_message", "show_debug_message", "show_error", "show_question",
+    "os_is_network_connected", "directory_exists", "file_exists",
+};
+
+static bool gTraceDone = false;
+
+static const char *routineIdentity(void *rt) {
+    if (rt == (void *)&F_GameChange) {
+        return "the runner's real F_GameChange";
+    }
+    if (rt == (void *)&F_Platform_Function_Not_Supported) {
+        return "the 'platform function not supported' stub";
+    }
+    if (rt == (void *)&F_Function_Not_Supported) {
+        return "the 'function not supported' stub";
+    }
+    return "some other routine";
+}
+
+// Runs once, as soon as the runner's function table exists, before the hooks are installed.
+static void traceSetup(void) {
+    if (gTraceDone) {
+        return;
+    }
+    gTraceDone = true;
+    if (gSkipTrace) {
+        drLog("[trace] skipped: the previous run started tracing and never finished (crash guard)");
+        return;
+    }
+    char marker[PATH_MAX];
+    snprintf(marker, sizeof(marker), "%s/.arch_trace_pending", gSavesDir);
+    int mfd = orig_open(marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (mfd >= 0) {
+        close(mfd);
+    }
+
+    int idx = -1;
+    Code_Function_Find("game_change", &idx);
+    if (idx >= 0) {
+        const char *nm = NULL;
+        void *rt = NULL;
+        int ac = -99;
+        drLog("[trace] reading the function table entry of game_change (index %d)", idx);
+        Code_Function_GET_the_function(idx, &nm, &rt, &ac);
+        drLog("[trace] game_change: name=%s argc=%d routine=%p -> %s", nm ? nm : "?", ac, rt, routineIdentity(rt));
+    }
+
+    for (size_t k = 0; k < sizeof(kTraceNames) / sizeof(kTraceNames[0]) && gTraceUsed < kTraceSlots; ++k) {
+        const char *name = kTraceNames[k];
+        int index = -1;
+        Code_Function_Find(name, &index);
+        if (index < 0) {
+            drLog("[trace] %s: not registered in this runner", name);
+            continue;
+        }
+        const char *nm = NULL;
+        void *rt = NULL;
+        int ac = -99;
+        Code_Function_GET_the_function(index, &nm, &rt, &ac);
+        if (rt == NULL || nm == NULL || strcmp(nm, name) != 0) {
+            drLog("[trace] %s: unexpected table entry (name=%s routine=%p), not traced", name, nm ? nm : "?", rt);
+            continue;
+        }
+        int slot = gTraceUsed++;
+        gTraceSlots[slot].name = name;
+        gTraceSlots[slot].orig = (TRoutine)rt;
+        gTraceSlots[slot].count = 0;
+        gTraceSlots[slot].epoch = 0;
+        Function_Replace(name, kTraceTramps[slot]);
+        drLog("[trace] %s traced (argc=%d, %s)", name, ac, routineIdentity(rt));
+    }
+    unlink(marker);  // finished without crashing
+}
+
 static bool gKeyHooksInstalled = false;
 
 // Swaps a GML built-in for `routine` if the runner has it registered.
@@ -1978,6 +2166,13 @@ static bool hookBuiltin(const char *name, TRoutine routine) {
 }
 
 static void installRunnerHooks(int attempt) {
+    if (!gTraceDone) {
+        int probe = -1;
+        Code_Function_Find("game_change", &probe);
+        if (probe >= 0) {
+            traceSetup();  // the function table exists now
+        }
+    }
     bool needKeys = !gKeyHooksInstalled && !gGamepadMode;
     bool needChange = !gGameChangeHooked && !gGameChangeOff;
     if (needKeys && hookBuiltin("keyboard_check", my_keyboard_check)) {
@@ -2008,6 +2203,9 @@ static void installRunnerHooks(int attempt) {
 static void keyChanged(long usage, bool down) {
     if (recordKey(usage, down)) {
         runOnMain(^{
+            if (down && (usage == 0x28 || usage == 0x1D || usage == 0x2C)) {
+                gTraceEpoch.fetch_add(1);  // Return / Z / Space: log what the game does next
+            }
             if (usage == 0x42) {  // F9 opens the chapter picker
                 if (down) {
                     [[DRChapterUI shared] present];
@@ -2107,6 +2305,14 @@ static void processPressesEvent(UIPressesEvent *event) {
 static IMP gOrigSendEvent = NULL;
 
 static void swizzled_sendEvent(id self, SEL _cmd, UIEvent *event) {
+    if (event.type == UIEventTypeTouches) {
+        for (UITouch *touch in [event allTouches]) {
+            if (touch.phase == UITouchPhaseBegan) {
+                gTraceEpoch.fetch_add(1);  // a new tap: log what the game does next
+                break;
+            }
+        }
+    }
     if (event.type == UIEventTypePresses && [event isKindOfClass:[UIPressesEvent class]]) {
         processPressesEvent((UIPressesEvent *)event);
     }
