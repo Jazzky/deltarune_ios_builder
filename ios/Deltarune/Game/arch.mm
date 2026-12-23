@@ -15,14 +15,16 @@
 //  3. Chapter picker (F9, or hold three fingers on the screen)
 //     game_change() does nothing in the iOS runner, so the chapter is chosen here, saved,
 //     and applied on the next start.
-//  4. game_change(): replaced with a handler that saves the requested chapter and asks the
-//     player to reopen the app. keyboard_check / _pressed / _released / _direct / _clear are
+//  4. Launcher / game_change(): the launcher does nothing on iOS because its OS switch has no iOS case;
+//     a patched copy (made in the caches folder) sends iOS down the macOS path, and game_change() is
+//     handled in-process by the runner's own F_GameChange (restart prompt as a fallback). keyboard_check / _pressed / _released / _direct / _clear are
 //     replaced by a complete keyboard backend (see "Keyboard backend" below).
 //     Optional empty marker files in Documents/:
 //       arch_gamepad_mode          keyboard drives a virtual gamepad instead of key injection
 //       arch_keyboard_compat       never use the own keyboard backend (runner's pressed/released events)
 //       arch_gamechange_off        leave game_change() alone
-//       arch_gamechange_inprocess  EXPERIMENTAL: also ask the runner to reload game data in-process
+//       arch_gamechange_restart    game_change(): save the chapter and ask to reopen instead of switching in-process
+//       arch_launcher_patch_off    do not patch the launcher (see patchLauncherSwitch)
 //  5. Diagnostics: Documents/arch_log.txt (previous session: arch_log_prev.txt), including a call
 //     tracer for launch-related GameMaker functions ([trace] lines).
 //
@@ -130,6 +132,7 @@ static char gDocsDir[PATH_MAX];
 static char gGameDir[PATH_MAX];
 static char gSavesDir[PATH_MAX];
 static char gChapterDir[PATH_MAX];  // game/chapterN_mac for the selected chapter, else ""
+static char gLauncherPatchPath[PATH_MAX];  // patched copy of the launcher's game.ios, or ""
 static char gBundlePrefix[4][PATH_MAX];
 static int gBundlePrefixCount = 0;
 static std::atomic<bool> gPathsReady{false};
@@ -336,6 +339,88 @@ static bool ensureParentDirs(const char *path) {
     return true;
 }
 
+// "chapter1_mac/mus/x.ogg" -> "mus/x.ogg". NULL if `rel` does not start with a chapterN_<platform>/ folder.
+// Shared files (mus/, saves) live outside the chapter folders; GameMaker may still ask for them
+// below the chapter's working directory.
+static const char *stripChapterPrefix(const char *rel) {
+    if (strncasecmp(rel, "chapter", 7) != 0 || rel[7] < '0' || rel[7] > '9' || rel[8] != '_') {
+        return NULL;
+    }
+    const char *slash = strchr(rel + 9, '/');
+    if (slash == NULL || slash[1] == '\0' || slash - rel > 24) {
+        return NULL;
+    }
+    return slash + 1;
+}
+
+static uint32_t rd32(const unsigned char *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static int signed23(uint32_t raw) {
+    int v = (int)(raw & 0x7FFFFFu);
+    return (v & 0x400000) ? v - 0x800000 : v;
+}
+
+// The launcher's chapter menu starts a chapter with
+//     switch (os_type) { case 0: ...; case 14: ...; case 22: ...; case 1: game_change("chapterN_mac", ...); }
+// and does nothing for any other OS, which is why picking a chapter on iOS did nothing. This finds that
+// switch in the compiled GameMaker bytecode (cases 0, 14, 22, 1 and a trailing default branch) and
+// makes the default branch jump to the macOS case, so iOS takes the macOS path.
+// Only the offset of one branch instruction changes (a single byte in practice).
+// Returns 1 = patched, 2 = already patched, 0 = pattern not found, -1 = ambiguous / unexpected layout.
+static int patchLauncherSwitch(unsigned char *data, size_t size, char *why, size_t whySize) {
+    static const uint32_t kDup = 0x86050000u;
+    static const uint32_t kCmpEq = 0x15520300u;
+    static const uint32_t kCases[4] = {0, 14, 22, 1};
+    const size_t kWords = 17;
+    why[0] = '\0';
+    if (size < kWords * 4) {
+        snprintf(why, whySize, "file too small");
+        return 0;
+    }
+    int hits = 0;
+    size_t at = 0;
+    for (size_t i = 0; i + kWords * 4 <= size; i += 4) {
+        if (rd32(data + i) != kDup) {
+            continue;
+        }
+        bool ok = true;
+        for (int c = 0; c < 4 && ok; ++c) {
+            const unsigned char *w = data + i + 16 * (size_t)c;
+            ok = rd32(w) == kDup && rd32(w + 4) == (0x840F0000u | kCases[c]) && rd32(w + 8) == kCmpEq && (rd32(w + 12) >> 24) == 0xB7;
+        }
+        ok = ok && (rd32(data + i + 64) >> 24) == 0xB6;
+        if (ok) {
+            hits++;
+            at = i;
+        }
+    }
+    if (hits != 1) {
+        snprintf(why, whySize, hits == 0 ? "OS switch not found" : "OS switch found %d times", hits);
+        return hits == 0 ? 0 : -1;
+    }
+    uint32_t btRaw = rd32(data + at + 60);
+    uint32_t bRaw = rd32(data + at + 64);
+    int btOff = signed23(btRaw);
+    int bOff = signed23(bRaw);
+    if (bOff == btOff - 1) {
+        snprintf(why, whySize, "already patched");
+        return 2;
+    }
+    int newOff = btOff - 1;  // the default branch is the word right after the last case branch
+    if (newOff <= 0 || newOff >= 400) {
+        snprintf(why, whySize, "unexpected branch offset %d", btOff);
+        return -1;
+    }
+    uint32_t nb = (bRaw & ~0x7FFFFFu) | ((uint32_t)newOff & 0x7FFFFFu);
+    memcpy(data + at + 64, &nb, sizeof(nb));
+    snprintf(why, whySize, "default branch %+d -> %+d words (file offset 0x%zx)", bOff, newOff, at + 64);
+    return 1;
+}
+
 enum { INTENT_READ = 0, INTENT_WRITE = 1 };
 
 // Maps a path the runner (or a system library) asked for onto the game/ and saves/ folders.
@@ -376,9 +461,12 @@ static bool redirectPath(const char *in, int intent, char *out, size_t outSize) 
         return false;
     }
 
+    const char *shared = stripChapterPrefix(rel);  // the same name without a chapterN_mac/ folder, or NULL
+
     if (intent == INTENT_WRITE) {
         char cand[PATH_MAX];
-        int n = snprintf(cand, sizeof(cand), "%s/%s", gSavesDir, rel);
+        // Everything the game writes goes to saves/<name>, whichever chapter folder was the working directory.
+        int n = snprintf(cand, sizeof(cand), "%s/%s", gSavesDir, shared != NULL ? shared : rel);
         if (n <= 0 || (size_t)n >= sizeof(cand) || (size_t)n >= outSize || !ensureParentDirs(cand)) {
             return false;
         }
@@ -389,11 +477,22 @@ static bool redirectPath(const char *in, int intent, char *out, size_t outSize) 
     if (resolveUnder(gSavesDir, rel, out, outSize)) {
         return true;
     }
+    if (gLauncherPatchPath[0] != '\0' && gChapterDir[0] == '\0' && strcasecmp(rel, "game.ios") == 0 &&
+        strlen(gLauncherPatchPath) < outSize) {
+        memcpy(out, gLauncherPatchPath, strlen(gLauncherPatchPath) + 1);  // the launcher, with the OS switch fixed
+        return true;
+    }
     if (gChapterDir[0] != '\0' && resolveUnder(gChapterDir, rel, out, outSize)) {
         return true;
     }
     if (resolveUnder(gGameDir, rel, out, outSize)) {
         return true;
+    }
+    if (shared != NULL) {  // chapter1_mac/mus/x.ogg etc.: shared files live outside the chapter folder
+        if (resolveUnder(gSavesDir, shared, out, outSize) || resolveUnder(gGameDir, shared, out, outSize)) {
+            return true;
+        }
+        rel = shared;
     }
     // Tolerate the two most common Files-app copy mistakes for music.
     if (strncasecmp(rel, "mus/", 4) == 0 && rel[4] != '\0') {
@@ -856,13 +955,15 @@ static void installMainImageRebinds(void) {
 static bool gGamepadMode = false;
 // Empty marker files in Documents/ (all optional):
 //   arch_gamechange_off        do not take over game_change() at all
-//   arch_gamechange_inprocess  EXPERIMENTAL: on game_change(), also ask the runner to reload in-process
+//   arch_gamechange_restart    on game_change(): do not reload in-process, save the chapter and ask to reopen
+//   arch_launcher_patch_off    do not patch the launcher's OS switch (see patchLauncherSwitch)
 static bool gGameChangeOff = false;
+static bool gGameChangeRestartOnly = false;
+static bool gLauncherPatchOff = false;
 // arch_keyboard_compat: never use the own keyboard backend (keep the runner's pressed/released events).
 static bool gKeyboardCompat = false;
 // Set when the previous run began tracing but never finished (it crashed): tracing is then skipped.
 static bool gSkipTrace = false;
-static bool gGameChangeInProcess = false;
 
 static void logListing(const char *label, const char *dir, int maxEntries) {
     DIR *d = opendir(dir);
@@ -942,6 +1043,86 @@ static bool writeChapterChoice(int n) {
     return w == 1;
 }
 
+// Builds (once per game.ios version) a copy of the launcher with the OS switch fixed, in the app's
+// caches folder. The original in game/ is never modified; redirectPath() serves the copy instead.
+static void prepareLauncherPatch(const char *cacheDir) {
+    gLauncherPatchPath[0] = '\0';
+    char src[PATH_MAX];
+    struct stat st;
+    if (!resolveUnder(gGameDir, "game.ios", src, sizeof(src)) || orig_stat(src, &st) != 0 || st.st_size < 1024 ||
+        st.st_size > 64 * 1024 * 1024) {
+        drLog("[patch] no launcher game.ios to patch in game/");
+        return;
+    }
+    char dst[PATH_MAX];
+    int n = snprintf(dst, sizeof(dst), "%s/arch_launcher_%lld_%lld.ios", cacheDir, (long long)st.st_size, (long long)st.st_mtime);
+    if (n <= 0 || (size_t)n >= sizeof(dst)) {
+        return;
+    }
+    struct stat st2;
+    if (orig_stat(dst, &st2) == 0 && st2.st_size == st.st_size) {
+        memcpy(gLauncherPatchPath, dst, strlen(dst) + 1);
+        drLog("[patch] launcher patch ready: %s", dst);
+        return;
+    }
+    std::vector<unsigned char> buf((size_t)st.st_size);
+    int fd = orig_open(src, O_RDONLY);
+    size_t got = 0;
+    while (fd >= 0 && got < buf.size()) {
+        ssize_t r = read(fd, buf.data() + got, buf.size() - got);
+        if (r <= 0) {
+            break;
+        }
+        got += (size_t)r;
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (got != buf.size()) {
+        drLog("[patch] could not read %s", src);
+        return;
+    }
+    char why[200];
+    int rc = patchLauncherSwitch(buf.data(), buf.size(), why, sizeof(why));
+    drLog("[patch] launcher OS switch: %s (%s)", rc == 1 ? "patched" : (rc == 2 ? "already patched" : "NOT patched"), why);
+    if (rc != 1) {
+        return;
+    }
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
+    int wfd = orig_open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    size_t done = 0;
+    while (wfd >= 0 && done < buf.size()) {
+        ssize_t w = write(wfd, buf.data() + done, buf.size() - done);
+        if (w <= 0) {
+            break;
+        }
+        done += (size_t)w;
+    }
+    if (wfd >= 0) {
+        close(wfd);
+    }
+    if (done != buf.size() || rename(tmp, dst) != 0) {
+        unlink(tmp);
+        drLog("[patch] could not write the patched launcher");
+        return;
+    }
+    DIR *d = opendir(cacheDir);  // drop copies made for older versions of game.ios
+    if (d != NULL) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (strncmp(e->d_name, "arch_launcher_", 14) == 0 && strstr(dst, e->d_name) == NULL) {
+                char old[PATH_MAX];
+                snprintf(old, sizeof(old), "%s/%s", cacheDir, e->d_name);
+                unlink(old);
+            }
+        }
+        closedir(d);
+    }
+    memcpy(gLauncherPatchPath, dst, strlen(dst) + 1);
+    drLog("[patch] wrote %s", dst);
+}
+
 static void prepareSandboxStorage(void) {
     @autoreleasepool {
         NSArray *docPaths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -991,9 +1172,21 @@ static void prepareSandboxStorage(void) {
         gKeyboardCompat = (orig_stat(flag, &st) == 0);
         snprintf(flag, sizeof(flag), "%s/arch_gamechange_off", gDocsDir);
         gGameChangeOff = (orig_stat(flag, &st) == 0);
-        snprintf(flag, sizeof(flag), "%s/arch_gamechange_inprocess", gDocsDir);
-        gGameChangeInProcess = (orig_stat(flag, &st) == 0);
+        snprintf(flag, sizeof(flag), "%s/arch_gamechange_restart", gDocsDir);
+        gGameChangeRestartOnly = (orig_stat(flag, &st) == 0);
+        snprintf(flag, sizeof(flag), "%s/arch_launcher_patch_off", gDocsDir);
+        gLauncherPatchOff = (orig_stat(flag, &st) == 0);
 
+        if (gChapterDir[0] == '\0' && !gLauncherPatchOff) {
+            NSArray *cachePaths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+            if (cachePaths.count > 0) {
+                NSString *caches = cachePaths[0];
+                if (![fm fileExistsAtPath:caches]) {
+                    [fm createDirectoryAtPath:caches withIntermediateDirectories:YES attributes:nil error:nil];
+                }
+                prepareLauncherPatch([caches fileSystemRepresentation]);
+            }
+        }
         if (chdir(gGameDir) != 0) {
             NSLog(@"[SandboxSetup] WARNING: chdir to Documents/game failed (errno=%d)", errno);
         }
@@ -1009,7 +1202,7 @@ static void prepareSandboxStorage(void) {
         }
         drLog("[setup] selected chapter = %d (%s)", chapter, gChapterDir[0] != '\0' ? gChapterDir : "launcher / game root");
         drLog("[setup] keyboard mode = %s", gGamepadMode ? "virtual gamepad" : (gKeyboardCompat ? "key injection, compatibility mode forced" : "key injection, own backend when the frame counter is usable"));
-        drLog("[setup] game_change handling = %s", gGameChangeOff ? "off" : (gGameChangeInProcess ? "experimental in-process reload, restart as fallback" : "save chapter + restart prompt"));
+        drLog("[setup] game_change handling = %s", gGameChangeOff ? "off" : (gGameChangeRestartOnly ? "save chapter + restart prompt" : "in-process reload, restart prompt as fallback"));
         logLayoutInventory();
 
         gPathsReady.store(true, std::memory_order_release);
@@ -1925,12 +2118,14 @@ static bool gPickerVisible = false;
 
 // ---------------------------------------------------------------------------
 // game_change().
-// The launcher (and the chapters, to get back) call game_change(dir, exe); the iOS runner
-// registers it as "not supported". Function_Replace swaps the GML built-in for the function
-// below, which works out the requested chapter from the arguments, saves it, and asks the
-// player to reopen the app (iOS cannot relaunch an app by itself). Reloading in-process via the
-// runner's own F_GameChange hung the game in testing, so that is opt-in only
-// (arch_gamechange_inprocess); the chapter is saved first either way.
+// The launcher's chapter menu calls game_change("chapterN_mac", params) on macOS, and does nothing on
+// other systems (see patchLauncherSwitch, which fixes that). The runner has a real F_GameChange, so the
+// call is taken over here only to learn which chapter is meant and to keep file lookups pointing at it:
+//   1. the chapter folder is selected (in memory only: the app starts in the launcher next time, as on a PC);
+//   2. the runner's own F_GameChange does the actual switch;
+//   3. if the runner does not load new game data within a few seconds, the chapter is saved and the player
+//      is asked to reopen the app (iOS cannot relaunch an app by itself).
+// With the marker folder arch_gamechange_restart, step 2 is skipped and the restart prompt is shown at once.
 // ---------------------------------------------------------------------------
 
 static bool gGameChangeHooked = false;
@@ -1953,19 +2148,23 @@ static void my_game_change(RValue &Result, CInstance *selfinst, CInstance *other
     readStringArg(arg, argc, 0, a0, sizeof(a0));
     readStringArg(arg, argc, 1, a1, sizeof(a1));
     int n = chapterFromGameChangeArgs(a0, a1);
-    bool saved = writeChapterChoice(n);
-    drLog("[gamechange] game_change(\"%s\", \"%s\") -> %s %d (saved=%d)", a0, a1, n > 0 ? "chapter" : "launcher", n, (int)saved);
+    drLog("[gamechange] game_change(\"%s\", \"%s\") -> %s %d", a0, a1, n > 0 ? "chapter" : "launcher", n);
 
-    if (!gGameChangeInProcess) {
+    if (gGameChangeRestartOnly) {
+        bool saved = writeChapterChoice(n);
+        drLog("[gamechange] restart-only mode: chapter saved=%d", (int)saved);
         [[DRChapterUI shared] promptRestartForChapter:n];
         return;
     }
-    selectChapterDir(n);  // only the experimental in-process path switches file redirects right away
+    selectChapterDir(n);  // file lookups follow the new chapter from now on
     gAwaitingReload.store(true);
+    drLog("[gamechange] asking the runner to switch (F_GameChange)");
     F_GameChange(Result, selfinst, otherinst, argc, arg);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    drLog("[gamechange] F_GameChange returned");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (gAwaitingReload.exchange(false)) {
-            drLog("[gamechange] no reload detected after 5 s: asking the player to reopen the app");
+            bool saved = writeChapterChoice(n);
+            drLog("[gamechange] no reload detected after 6 s: chapter saved=%d, asking the player to reopen the app", (int)saved);
             [[DRChapterUI shared] promptRestartForChapter:n];
         }
     });
@@ -2418,18 +2617,6 @@ static void installKeyboardSupport(void) {
                                        dispatch_get_main_queue(), ^{
                                            installRunnerHooks(0);
                                        });
-                        if (readChapterChoice() < 0) {
-                            // First run: offer the chapter picker once.
-                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
-                                           dispatch_get_main_queue(), ^{
-                                               for (int n = 1; n <= 9; ++n) {
-                                                   if (chapterAvailable(n)) {
-                                                       [[DRChapterUI shared] present];
-                                                       break;
-                                                   }
-                                               }
-                                           });
-                        }
                     }
                     [[DRChapterUI shared] attachGestureToKeyWindow];
                     if (!infoLogged.exchange(true)) {
