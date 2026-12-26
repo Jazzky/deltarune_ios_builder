@@ -16,15 +16,16 @@
 //     game_change() does nothing in the iOS runner, so the chapter is chosen here, saved,
 //     and applied on the next start.
 //  4. Launcher / game_change(): the launcher does nothing on iOS because its OS switch has no iOS case;
-//     a patched copy (made in the caches folder) sends iOS down the macOS path, and game_change() is
-//     handled in-process by the runner's own F_GameChange (restart prompt as a fallback). keyboard_check / _pressed / _released / _direct / _clear are
+//     a patched copy (made in the caches folder) sends iOS down the macOS path. The chapters' own
+//     "chapter select" button has the same flaw and is fixed in memory after the chapter loads. game_change()
+//     saves the requested chapter and asks the player to reopen the app. keyboard_check / _pressed / _released / _direct / _clear are
 //     replaced by a complete keyboard backend (see "Keyboard backend" below).
 //     Optional empty marker files in Documents/:
 //       arch_gamepad_mode          keyboard drives a virtual gamepad instead of key injection
 //       arch_keyboard_compat       never use the own keyboard backend (runner's pressed/released events)
 //       arch_gamechange_off        leave game_change() alone
-//       arch_gamechange_restart    game_change(): save the chapter and ask to reopen instead of switching in-process
-//       arch_launcher_patch_off    do not patch the launcher (see patchLauncherSwitch)
+//       arch_gamechange_inprocess  EXPERIMENT: game_change() also tries game_restart() to see if the runner reloads
+//       arch_launcher_patch_off    do not patch the launcher (see findGameChangeSwitchFixes)
 //  5. Diagnostics: Documents/arch_log.txt (previous session: arch_log_prev.txt), including a call
 //     tracer for launch-related GameMaker functions ([trace] lines).
 //
@@ -75,20 +76,41 @@ static std::atomic<int> gMissLog{0};
 static std::atomic<int> gOkLog{0};
 static std::atomic<int> gKeyLog{0};
 
+extern "C" {
+extern void *volatile g_pWADBaseAddress;  // the loaded game data in memory (checked for "FORM" before use)
+extern void *volatile g_pWADEndAddress;
+}
+
+static uint64_t nowNs(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static uint64_t gLogStartNs = 0;
+
+// Every line starts with the seconds since the first log line, to show where time goes.
 static void drLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void drLog(const char *fmt, ...) {
     int fd = gLogFd;
     if (fd < 0 || gLogLines.fetch_add(1) >= 1500) {
         return;
     }
+    uint64_t now = nowNs();
+    if (gLogStartNs == 0) {
+        gLogStartNs = now;
+    }
     char buf[1100];
+    int p = snprintf(buf, sizeof(buf) - 2, "[%8.3f] ", (double)(now - gLogStartNs) / 1e9);
+    if (p < 0 || p > 24) {
+        p = 0;
+    }
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
+    int n = vsnprintf(buf + p, sizeof(buf) - 2 - (size_t)p, fmt, ap);
     va_end(ap);
     if (n <= 0) {
         return;
     }
+    n += p;
     if (n > (int)sizeof(buf) - 2) {
         n = (int)sizeof(buf) - 2;
     }
@@ -97,10 +119,6 @@ static void drLog(const char *fmt, ...) {
     ssize_t w = write(fd, buf, (size_t)n);
     (void)w;
     errno = savedErrno;
-}
-
-static uint64_t nowNs(void) {
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
 // ============================================================================
@@ -364,61 +382,203 @@ static int signed23(uint32_t raw) {
     return (v & 0x400000) ? v - 0x800000 : v;
 }
 
-// The launcher's chapter menu starts a chapter with
-//     switch (os_type) { case 0: ...; case 14: ...; case 22: ...; case 1: game_change("chapterN_mac", ...); }
-// and does nothing for any other OS, which is why picking a chapter on iOS did nothing. This finds that
-// switch in the compiled GameMaker bytecode (cases 0, 14, 22, 1 and a trailing default branch) and
-// makes the default branch jump to the macOS case, so iOS takes the macOS path.
-// Only the offset of one branch instruction changes (a single byte in practice).
-// Returns 1 = patched, 2 = already patched, 0 = pattern not found, -1 = ambiguous / unexpected layout.
-static int patchLauncherSwitch(unsigned char *data, size_t size, char *why, size_t whySize) {
+// GameMaker data files: a "FORM" header followed by chunks (4-char name, 32-bit length, data).
+static bool findChunk(const unsigned char *data, size_t size, const char *name, size_t *off, size_t *len) {
+    if (size < 16 || memcmp(data, "FORM", 4) != 0) {
+        return false;
+    }
+    size_t pos = 8;
+    while (pos + 8 <= size) {
+        size_t clen = rd32(data + pos + 4);
+        if (clen > size - pos - 8) {
+            return false;
+        }
+        if (memcmp(data + pos, name, 4) == 0) {
+            *off = pos + 8;
+            *len = clen;
+            return true;
+        }
+        pos += 8 + clen;
+    }
+    return false;
+}
+
+// File offsets of the operand word of every call to the built-in function `fname`, read from the FUNC chunk
+// (each function lists where it is first referenced; every reference holds the offset of the next one).
+// Returns false if the file has no readable FUNC chunk; an unreferenced function is not an error.
+static bool findCallOperands(const unsigned char *data, size_t size, const char *fname, std::vector<size_t> &out) {
+    size_t funcOff = 0, funcLen = 0;
+    if (!findChunk(data, size, "FUNC", &funcOff, &funcLen) || funcLen < 4) {
+        return false;
+    }
+    size_t nlen = strlen(fname);
+    uint32_t count = rd32(data + funcOff);
+    for (uint32_t i = 0; i < count; ++i) {
+        size_t e = funcOff + 4 + 12 * (size_t)i;
+        if (e + 12 > funcOff + funcLen) {
+            break;
+        }
+        size_t nameOff = rd32(data + e);
+        uint32_t occ = rd32(data + e + 4);
+        size_t a = rd32(data + e + 8);
+        if (nameOff + nlen + 1 > size || memcmp(data + nameOff, fname, nlen + 1) != 0) {
+            continue;
+        }
+        for (uint32_t k = 0; k < occ && out.size() < 4096; ++k) {
+            if (a + 4 > size) {
+                break;
+            }
+            out.push_back(a);
+            a += rd32(data + a) & 0x07FFFFFFu;
+        }
+        break;
+    }
+    return true;
+}
+
+// The compiled form of
+//     switch (os_type) { case os_windows: ... case os_ps4: ... case os_ps5: ... case os_macosx: game_change(...); }
+// is four groups (dup, pushi <os>, cmp ==, bt <case>) followed by one unconditional branch (the default).
+// The launcher and every chapter use it to start another game, and it does nothing on any other OS, which is
+// why those menus did nothing on iOS. For each such switch whose macOS case really calls game_change, the
+// default branch is redirected to the macOS case, so iOS takes the macOS path. Only that one branch offset changes.
+struct OsSwitchFix {
+    size_t offset;       // file offset of the default branch word to change
+    uint32_t oldWord;    // ... and its current / new value
+    uint32_t newWord;
+    size_t ctxOffset;    // start of the 17-word switch, and its words: used to recognise the same code in memory
+    uint32_t ctx[17];
+};
+
+// Returns the number of fixes needed (>0), 0 if there is nothing to do, -1 if this is not a usable data file.
+static int findGameChangeSwitchFixes(const unsigned char *data, size_t size, std::vector<OsSwitchFix> &fixes, char *why, size_t whySize) {
     static const uint32_t kDup = 0x86050000u;
     static const uint32_t kCmpEq = 0x15520300u;
-    static const uint32_t kCases[4] = {0, 14, 22, 1};
-    const size_t kWords = 17;
     why[0] = '\0';
-    if (size < kWords * 4) {
-        snprintf(why, whySize, "file too small");
-        return 0;
+    fixes.clear();
+    size_t codeOff = 0, codeLen = 0;
+    std::vector<size_t> calls;
+    if (!findChunk(data, size, "CODE", &codeOff, &codeLen) || !findCallOperands(data, size, "game_change", calls)) {
+        snprintf(why, whySize, "not a readable GameMaker data file");
+        return -1;
     }
-    int hits = 0;
-    size_t at = 0;
-    for (size_t i = 0; i + kWords * 4 <= size; i += 4) {
+    const size_t end = codeOff + codeLen;
+    int matches = 0, leading = 0, already = 0;
+    for (size_t i = codeOff; i + 17 * 4 <= end; i += 4) {
         if (rd32(data + i) != kDup) {
             continue;
         }
+        int seen = 0;
+        int macGroup = -1;
         bool ok = true;
         for (int c = 0; c < 4 && ok; ++c) {
             const unsigned char *w = data + i + 16 * (size_t)c;
-            ok = rd32(w) == kDup && rd32(w + 4) == (0x840F0000u | kCases[c]) && rd32(w + 8) == kCmpEq && (rd32(w + 12) >> 24) == 0xB7;
+            uint32_t k = rd32(w + 4);
+            ok = rd32(w) == kDup && (k & 0xFFFF0000u) == 0x840F0000u && rd32(w + 8) == kCmpEq && (rd32(w + 12) >> 24) == 0xB7;
+            if (!ok) {
+                break;
+            }
+            switch (k & 0xFFFFu) {  // os_windows, os_macosx, os_ps4, os_ps5, each exactly once
+                case 0: seen |= 1; break;
+                case 1: seen |= 2; macGroup = c; break;
+                case 14: seen |= 4; break;
+                case 22: seen |= 8; break;
+                default: ok = false; break;
+            }
         }
-        ok = ok && (rd32(data + i + 64) >> 24) == 0xB6;
-        if (ok) {
-            hits++;
-            at = i;
+        if (!ok || seen != 15 || (rd32(data + i + 64) >> 24) != 0xB6) {
+            continue;
+        }
+        matches++;
+        const size_t btAt = i + 16 * (size_t)macGroup + 12;
+        const long long macTarget = (long long)btAt + 4LL * signed23(rd32(data + btAt));
+        if (macTarget < (long long)codeOff || macTarget + 4 > (long long)end) {
+            continue;
+        }
+        const size_t bAt = i + 64;
+        const uint32_t bRaw = rd32(data + bAt);
+        // The macOS case ends where the next case starts, or at the switch's end label (the default branch's
+        // original target), whichever comes first. Only calls inside that range count.
+        long long macEnd = macTarget + 4 * 60;
+        for (int c = 0; c < 5; ++c) {
+            long long target = c < 4 ? (long long)(i + 16 * (size_t)c + 12) + 4LL * signed23(rd32(data + i + 16 * (size_t)c + 12))
+                                     : (long long)bAt + 4LL * signed23(bRaw);
+            if (target > macTarget && target < macEnd) {
+                macEnd = target;
+            }
+        }
+        bool callsIt = false;  // does the macOS case contain a call to game_change?
+        for (size_t a : calls) {
+            if (a >= 4 && (long long)(a - 4) >= macTarget && (long long)(a - 4) < macEnd) {
+                callsIt = true;
+                break;
+            }
+        }
+        if (!callsIt) {
+            continue;
+        }
+        leading++;
+        const long long newOff = (macTarget - (long long)bAt) / 4;
+        if ((macTarget - (long long)bAt) % 4 != 0 || newOff <= 0 || newOff >= 0x3FFFFF) {
+            continue;
+        }
+        if (signed23(bRaw) == newOff) {
+            already++;
+            continue;
+        }
+        OsSwitchFix f;
+        f.offset = bAt;
+        f.oldWord = bRaw;
+        f.newWord = (bRaw & ~0x7FFFFFu) | ((uint32_t)newOff & 0x7FFFFFu);
+        f.ctxOffset = i;
+        for (int k = 0; k < 17; ++k) {
+            f.ctx[k] = rd32(data + i + 4 * (size_t)k);
+        }
+        fixes.push_back(f);
+    }
+    snprintf(why, whySize, "%d os_type switches, %d lead to game_change, %d already fixed, %d to fix (game_change is called %zu times)",
+             matches, leading, already, (int)fixes.size(), calls.size());
+    if (fixes.empty() && already == 0 && !calls.empty()) {
+        // Nothing recognised: record the code before the first few calls so the pattern can be adjusted.
+        for (size_t n = 0; n < calls.size() && n < 6; ++n) {
+            size_t callWord = calls[n] - 4;
+            size_t from = callWord >= codeOff + 4 * 40 ? callWord - 4 * 40 : codeOff;
+            char dump[1000];
+            int pos = snprintf(dump, sizeof(dump), "[wadpatch] call site %zu at 0x%zx, words from 0x%zx:", n, callWord, from);
+            for (size_t a = from; a <= callWord && a + 4 <= size && pos < (int)sizeof(dump) - 12; a += 4) {
+                pos += snprintf(dump + pos, sizeof(dump) - (size_t)pos, " %08x", rd32(data + a));
+            }
+            drLog("%s", dump);
         }
     }
-    if (hits != 1) {
-        snprintf(why, whySize, hits == 0 ? "OS switch not found" : "OS switch found %d times", hits);
-        return hits == 0 ? 0 : -1;
+    return (int)fixes.size();
+}
+
+// Applies the fixes to a copy of the file (or any buffer that is the file). Returns how many were applied.
+static int applySwitchFixes(unsigned char *buf, size_t size, const std::vector<OsSwitchFix> &fixes) {
+    int applied = 0;
+    for (size_t i = 0; i < fixes.size(); ++i) {
+        if (fixes[i].offset + 4 <= size && rd32(buf + fixes[i].offset) == fixes[i].oldWord) {
+            memcpy(buf + fixes[i].offset, &fixes[i].newWord, 4);
+            applied++;
+        }
     }
-    uint32_t btRaw = rd32(data + at + 60);
-    uint32_t bRaw = rd32(data + at + 64);
-    int btOff = signed23(btRaw);
-    int bOff = signed23(bRaw);
-    if (bOff == btOff - 1) {
-        snprintf(why, whySize, "already patched");
-        return 2;
+    return applied;
+}
+
+enum { WAD_MISMATCH = 0, WAD_NEEDS_PATCH = 1, WAD_ALREADY = 2 };
+
+// Decides, from the 17 words found in memory where the switch should be, whether it is the same code as in the file.
+static int classifyWadWords(const uint32_t *memWords, const OsSwitchFix &fix) {
+    for (int k = 0; k < 16; ++k) {
+        if (memWords[k] != fix.ctx[k]) {
+            return WAD_MISMATCH;
+        }
     }
-    int newOff = btOff - 1;  // the default branch is the word right after the last case branch
-    if (newOff <= 0 || newOff >= 400) {
-        snprintf(why, whySize, "unexpected branch offset %d", btOff);
-        return -1;
+    if (memWords[16] == fix.oldWord) {
+        return WAD_NEEDS_PATCH;
     }
-    uint32_t nb = (bRaw & ~0x7FFFFFu) | ((uint32_t)newOff & 0x7FFFFFu);
-    memcpy(data + at + 64, &nb, sizeof(nb));
-    snprintf(why, whySize, "default branch %+d -> %+d words (file offset 0x%zx)", bOff, newOff, at + 64);
-    return 1;
+    return memWords[16] == fix.newWord ? WAD_ALREADY : WAD_MISMATCH;
 }
 
 enum { INTENT_READ = 0, INTENT_WRITE = 1 };
@@ -955,10 +1115,10 @@ static void installMainImageRebinds(void) {
 static bool gGamepadMode = false;
 // Empty marker files in Documents/ (all optional):
 //   arch_gamechange_off        do not take over game_change() at all
-//   arch_gamechange_restart    on game_change(): do not reload in-process, save the chapter and ask to reopen
-//   arch_launcher_patch_off    do not patch the launcher's OS switch (see patchLauncherSwitch)
+//   arch_gamechange_inprocess  EXPERIMENT: on game_change(), also ask the runner to game_restart() and see if it reloads
+//   arch_launcher_patch_off    do not patch the launcher's OS switch (see findGameChangeSwitchFixes)
 static bool gGameChangeOff = false;
-static bool gGameChangeRestartOnly = false;
+static bool gGameChangeInProcess = false;
 static bool gLauncherPatchOff = false;
 // arch_keyboard_compat: never use the own keyboard backend (keep the runner's pressed/released events).
 static bool gKeyboardCompat = false;
@@ -1082,10 +1242,11 @@ static void prepareLauncherPatch(const char *cacheDir) {
         drLog("[patch] could not read %s", src);
         return;
     }
-    char why[200];
-    int rc = patchLauncherSwitch(buf.data(), buf.size(), why, sizeof(why));
-    drLog("[patch] launcher OS switch: %s (%s)", rc == 1 ? "patched" : (rc == 2 ? "already patched" : "NOT patched"), why);
-    if (rc != 1) {
+    char why[400];
+    std::vector<OsSwitchFix> fixes;
+    int rc = findGameChangeSwitchFixes(buf.data(), buf.size(), fixes, why, sizeof(why));
+    drLog("[patch] launcher: %s", why);
+    if (rc <= 0 || applySwitchFixes(buf.data(), buf.size(), fixes) != rc) {
         return;
     }
     char tmp[PATH_MAX];
@@ -1121,6 +1282,86 @@ static void prepareLauncherPatch(const char *cacheDir) {
     }
     memcpy(gLauncherPatchPath, dst, strlen(dst) + 1);
     drLog("[patch] wrote %s", dst);
+}
+
+// ---- fixing the data of a loaded chapter in memory --------------------------------------------------------
+// Chapters are ~150 MB, too big to copy. Instead the file is scanned (memory-mapped, only the code is read) and,
+// once the runner has the same data in memory (g_pWADBaseAddress), the one branch word is changed there.
+// Memory is read and written through the kernel's checked calls, so a wrong pointer cannot crash the app.
+
+static bool safeRead(uintptr_t addr, void *out, size_t n) {
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)addr, (vm_size_t)n, (vm_address_t)out, &got);
+    return kr == KERN_SUCCESS && got == n;
+}
+
+static bool safeWrite32(uintptr_t addr, uint32_t value) {
+    kern_return_t kr = vm_write(mach_task_self(), (vm_address_t)addr, (vm_offset_t)&value, (mach_msg_type_number_t)sizeof(value));
+    if (kr != KERN_SUCCESS) {
+        vm_address_t page = (vm_address_t)addr & ~((vm_address_t)getpagesize() - 1);
+        if (vm_protect(mach_task_self(), page, (vm_size_t)getpagesize(), FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+            return false;
+        }
+        *(volatile uint32_t *)addr = value;
+    }
+    uint32_t back = 0;
+    return safeRead(addr, &back, sizeof(back)) && back == value;
+}
+
+static void startWadPatch(const char *gamePath) {
+    std::string path = gamePath;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        int fd = orig_open(path.c_str(), O_RDONLY);
+        struct stat st;
+        if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 1024) {
+            if (fd >= 0) {
+                close(fd);
+            }
+            drLog("[wadpatch] cannot read %s", path.c_str());
+            return;
+        }
+        void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (map == MAP_FAILED) {
+            drLog("[wadpatch] cannot map %s", path.c_str());
+            return;
+        }
+        uint64_t t0 = nowNs();
+        std::vector<OsSwitchFix> fixes;
+        char why[400];
+        findGameChangeSwitchFixes((const unsigned char *)map, (size_t)st.st_size, fixes, why, sizeof(why));
+        munmap(map, (size_t)st.st_size);
+        drLog("[wadpatch] scan of %lld MB took %.0f ms: %s", (long long)(st.st_size >> 20), (double)(nowNs() - t0) / 1e6, why);
+        std::vector<char> done(fixes.size(), 0);
+        size_t remaining = fixes.size();
+        for (int attempt = 0; remaining > 0 && attempt < 900; ++attempt) {  // up to 90 s for the runner to finish loading
+            usleep(100000);
+            uintptr_t base = (uintptr_t)g_pWADBaseAddress;
+            uintptr_t end = (uintptr_t)g_pWADEndAddress;
+            uint32_t magic = 0;
+            if (base == 0 || end <= base || !safeRead(base, &magic, sizeof(magic)) || magic != 0x4D524F46u) {  // "FORM"
+                continue;
+            }
+            for (size_t i = 0; i < fixes.size(); ++i) {
+                const OsSwitchFix &f = fixes[i];
+                uint32_t words[17];
+                if (done[i] || f.ctxOffset + sizeof(words) > end - base || !safeRead(base + f.ctxOffset, words, sizeof(words))) {
+                    continue;
+                }
+                int c = classifyWadWords(words, f);
+                if (c == WAD_MISMATCH) {
+                    continue;
+                }
+                bool ok = (c == WAD_ALREADY) || safeWrite32(base + f.offset, f.newWord);
+                drLog("[wadpatch] switch at 0x%zx in memory: %s", f.ctxOffset, c == WAD_ALREADY ? "already fixed" : (ok ? "FIXED" : "could not write"));
+                done[i] = 1;
+                remaining--;
+            }
+        }
+        if (remaining > 0) {
+            drLog("[wadpatch] gave up: %zu switch(es) not found in memory", remaining);
+        }
+    });
 }
 
 static void prepareSandboxStorage(void) {
@@ -1172,8 +1413,8 @@ static void prepareSandboxStorage(void) {
         gKeyboardCompat = (orig_stat(flag, &st) == 0);
         snprintf(flag, sizeof(flag), "%s/arch_gamechange_off", gDocsDir);
         gGameChangeOff = (orig_stat(flag, &st) == 0);
-        snprintf(flag, sizeof(flag), "%s/arch_gamechange_restart", gDocsDir);
-        gGameChangeRestartOnly = (orig_stat(flag, &st) == 0);
+        snprintf(flag, sizeof(flag), "%s/arch_gamechange_inprocess", gDocsDir);
+        gGameChangeInProcess = (orig_stat(flag, &st) == 0);
         snprintf(flag, sizeof(flag), "%s/arch_launcher_patch_off", gDocsDir);
         gLauncherPatchOff = (orig_stat(flag, &st) == 0);
 
@@ -1185,6 +1426,12 @@ static void prepareSandboxStorage(void) {
                     [fm createDirectoryAtPath:caches withIntermediateDirectories:YES attributes:nil error:nil];
                 }
                 prepareLauncherPatch([caches fileSystemRepresentation]);
+            }
+        }
+        if (gChapterDir[0] != '\0' && !gLauncherPatchOff) {
+            char gameIos[PATH_MAX];
+            if (resolveUnder(gChapterDir, "game.ios", gameIos, sizeof(gameIos))) {
+                startWadPatch(gameIos);
             }
         }
         if (chdir(gGameDir) != 0) {
@@ -1202,7 +1449,7 @@ static void prepareSandboxStorage(void) {
         }
         drLog("[setup] selected chapter = %d (%s)", chapter, gChapterDir[0] != '\0' ? gChapterDir : "launcher / game root");
         drLog("[setup] keyboard mode = %s", gGamepadMode ? "virtual gamepad" : (gKeyboardCompat ? "key injection, compatibility mode forced" : "key injection, own backend when the frame counter is usable"));
-        drLog("[setup] game_change handling = %s", gGameChangeOff ? "off" : (gGameChangeRestartOnly ? "save chapter + restart prompt" : "in-process reload, restart prompt as fallback"));
+        drLog("[setup] game_change handling = %s", gGameChangeOff ? "off" : (gGameChangeInProcess ? "experiment: game_restart(), restart prompt as fallback" : "save chapter + restart prompt"));
         logLayoutInventory();
 
         gPathsReady.store(true, std::memory_order_release);
@@ -1490,6 +1737,7 @@ void Code_Function_GET_the_function(int index, const char **name, void **routine
 void F_Platform_Function_Not_Supported(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
 void F_Function_Not_Supported(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
 extern "C" volatile int g_IOFrameCount;  // the runner's per-step counter (validated at run time)
+void F_GameRestart(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
 void F_GameChange(RValue &Result, CInstance *selfinst, CInstance *otherinst, int argc, RValue *arg);
 typedef void (*TRoutine)(RValue &, CInstance *, CInstance *, int, RValue *);
 void Function_Replace(const char *name, TRoutine routine);
@@ -2094,7 +2342,7 @@ static bool gPickerVisible = false;
 - (void)promptRestartForChapter:(int)n {
     gPickerVisible = true;
     releaseAllInput();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIViewController *top = [self topViewController];
         if (top == nil) {
             exit(0);
@@ -2118,14 +2366,13 @@ static bool gPickerVisible = false;
 
 // ---------------------------------------------------------------------------
 // game_change().
-// The launcher's chapter menu calls game_change("chapterN_mac", params) on macOS, and does nothing on
-// other systems (see patchLauncherSwitch, which fixes that). The runner has a real F_GameChange, so the
-// call is taken over here only to learn which chapter is meant and to keep file lookups pointing at it:
-//   1. the chapter folder is selected (in memory only: the app starts in the launcher next time, as on a PC);
-//   2. the runner's own F_GameChange does the actual switch;
-//   3. if the runner does not load new game data within a few seconds, the chapter is saved and the player
-//      is asked to reopen the app (iOS cannot relaunch an app by itself).
-// With the marker folder arch_gamechange_restart, step 2 is skipped and the restart prompt is shown at once.
+// The launcher's chapter menu and every chapter's "chapter select" button call game_change(dir, params) on macOS
+// and do nothing on other systems; the data is fixed for iOS by findGameChangeSwitchFixes. The runner's own
+// F_GameChange does nothing on iOS (the call returns and no new game data is ever loaded), so the switch is done
+// by restarting the app: the chapter that was asked for is saved and the player is told to reopen the app (iOS
+// cannot relaunch an app by itself). The app starts in the saved chapter (0 = the launcher).
+// With the marker folder arch_gamechange_inprocess, game_restart() is also tried first, to find out whether the
+// runner reloads game.ios by itself when it restarts (it then picks up the new chapter through the file redirect).
 // ---------------------------------------------------------------------------
 
 static bool gGameChangeHooked = false;
@@ -2148,23 +2395,20 @@ static void my_game_change(RValue &Result, CInstance *selfinst, CInstance *other
     readStringArg(arg, argc, 0, a0, sizeof(a0));
     readStringArg(arg, argc, 1, a1, sizeof(a1));
     int n = chapterFromGameChangeArgs(a0, a1);
-    drLog("[gamechange] game_change(\"%s\", \"%s\") -> %s %d", a0, a1, n > 0 ? "chapter" : "launcher", n);
+    bool saved = writeChapterChoice(n);
+    drLog("[gamechange] game_change(\"%s\", \"%s\") -> %s %d, saved=%d", a0, a1, n > 0 ? "chapter" : "launcher", n, (int)saved);
 
-    if (gGameChangeRestartOnly) {
-        bool saved = writeChapterChoice(n);
-        drLog("[gamechange] restart-only mode: chapter saved=%d", (int)saved);
+    if (!gGameChangeInProcess) {
         [[DRChapterUI shared] promptRestartForChapter:n];
         return;
     }
-    selectChapterDir(n);  // file lookups follow the new chapter from now on
+    selectChapterDir(n);  // if the runner reloads, file lookups must already point at the new chapter
     gAwaitingReload.store(true);
-    drLog("[gamechange] asking the runner to switch (F_GameChange)");
-    F_GameChange(Result, selfinst, otherinst, argc, arg);
-    drLog("[gamechange] F_GameChange returned");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    drLog("[gamechange] experiment: game_restart()");
+    F_GameRestart(Result, selfinst, otherinst, 0, NULL);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (gAwaitingReload.exchange(false)) {
-            bool saved = writeChapterChoice(n);
-            drLog("[gamechange] no reload detected after 6 s: chapter saved=%d, asking the player to reopen the app", (int)saved);
+            drLog("[gamechange] the runner did not reload game data: asking the player to reopen the app");
             [[DRChapterUI shared] promptRestartForChapter:n];
         }
     });
